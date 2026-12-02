@@ -195,6 +195,7 @@ pub fn collect(h: &dyn HostRead, p: &Paths, scope: Scope) -> Result<HostFacts, S
         },
     };
     f.initrd_net = initrd_net(h, &f.kata);
+    f.kata_kernel = kata_kernel(h, &f.kata);
     f.firewall = firewall(h);
     let mode = |path: &Path| {
         from_io(path, h.stat(path)).map(|s| Mode {
@@ -335,6 +336,23 @@ fn initrd_net(h: &dyn HostRead, kata: &Fact<facts::Kata>) -> Fact<bool> {
         Ok(Some(body)) => Fact::Known(String::from_utf8_lossy(&body).contains(INITRD_LOADS)),
         Ok(None) => Fact::Known(false),
         Err(e) => Fact::Skipped(format!("{initrd}: {e}")),
+    }
+}
+
+/// Whether the kernel Kata boots exists. `stat` follows symlinks, so the dangling
+/// `vmlinuz.container` a kernel update leaves behind reads as missing (#1669).
+fn kata_kernel(h: &dyn HostRead, kata: &Fact<facts::Kata>) -> Fact<bool> {
+    let Some(kata) = kata.known() else {
+        return Fact::Skipped("no Kata configuration".into());
+    };
+    let Some(kernel) = &kata.kernel else {
+        return Fact::Skipped("Kata's configuration names no kernel".into());
+    };
+    let path = Path::new(kernel);
+    match h.stat(path) {
+        Ok(_) => Fact::Known(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Fact::Known(false),
+        Err(e) => from_io(path, Err::<bool, _>(e)),
     }
 }
 
@@ -666,6 +684,7 @@ mod tests {
     }
 
     const INITRD: &str = "/var/cache/kata-containers/kata-containers-initrd.img";
+    const KERNEL: &str = "/var/cache/kata-containers/vmlinuz.container";
 
     fn file_stat(uid: u32, perm: u32) -> Stat {
         Stat {
@@ -708,7 +727,8 @@ mod tests {
         .file(
             "/etc/kata-containers/configuration.toml",
             &format!(
-                "[hypervisor.qemu]\ninitrd = \"{INITRD}\"\ndefault_vcpus = 2\ndefault_maxvcpus = 0\n\
+                "[hypervisor.qemu]\ninitrd = \"{INITRD}\"\nkernel = \"{KERNEL}\"\n\
+                 default_vcpus = 2\ndefault_maxvcpus = 0\n\
                  default_memory = 2048\ndefault_maxmemory = 8192\n"
             ),
         )
@@ -717,6 +737,7 @@ mod tests {
         .stat("/dev/sda3", Stat { rdev: (8 << 8) | 3, ..file_stat(0, 0o660) })
         .stat("/dev/kvm", file_stat(0, 0o666))
         .stat(INITRD, file_stat(0, 0o644))
+        .stat(KERNEL, file_stat(0, 0o644))
         .stat("/etc/agent-cloud/tokens", file_stat(0, 0o600))
         .stat("/etc/agent-cloud/egress-allow.txt", file_stat(0, 0o600))
         .stat("/etc/agent-cloud/egress/agents", file_stat(0, 0o600))
@@ -770,6 +791,7 @@ mod tests {
         assert_eq!(f.kata.known().and_then(|k| k.default_maxmemory), Some(8192));
         assert_eq!(f.kvm, Fact::Known(Kvm::Usable));
         assert_eq!(f.initrd_net, Fact::Known(true));
+        assert_eq!(f.kata_kernel, Fact::Known(true));
         assert_eq!(
             f.firewall,
             Fact::Known(Firewall {
@@ -815,6 +837,7 @@ mod tests {
         // Settings only: no prerequisites read.
         let s = collected(&h, Scope::Settings);
         assert!(matches!(s.kvm, Fact::Skipped(_)) && matches!(s.initrd_net, Fact::Skipped(_)));
+        assert!(matches!(s.kata_kernel, Fact::Skipped(_)));
     }
 
     #[test]
@@ -850,6 +873,29 @@ mod tests {
         assert!(matches!(
             collected(&h, Scope::Settings).kata,
             Fact::Invalid(_)
+        ));
+        // A kernel update removed the kernel the symlink points at (#1669); no kernel key at all
+        // is not judged.
+        h.files.insert(
+            "/etc/kata-containers/configuration.toml".into(),
+            format!("[hypervisor.qemu]\ninitrd = \"{INITRD}\"\nkernel = \"{KERNEL}\"\n"),
+        );
+        h.stats.remove(Path::new(KERNEL));
+        let f = collected(&h, Scope::Full);
+        assert_eq!(f.kata_kernel, Fact::Known(false));
+        let doc = ac_domain::tune::recommend(&f, ac_domain::tune::Profile::Build);
+        let k = doc
+            .iter()
+            .find(|x| x.rule == "prereq.kata_kernel")
+            .map(|x| x.status);
+        assert_eq!(k, Some(ac_domain::tune::Status::Error));
+        h.files.insert(
+            "/etc/kata-containers/configuration.toml".into(),
+            format!("[hypervisor.qemu]\ninitrd = \"{INITRD}\"\n"),
+        );
+        assert!(matches!(
+            collected(&h, Scope::Full).kata_kernel,
+            Fact::Skipped(_)
         ));
         // Without its size the host cannot be judged at all.
         h.files.remove(Path::new("/proc/meminfo"));

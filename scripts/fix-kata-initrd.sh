@@ -9,7 +9,8 @@
 # reclaim_guest_freed_memory = true does nothing (#478, ADR-032).
 # The initrd has no udev and nothing that reads kata-modules.conf, so the modules are also
 # decompressed (busybox insmod cannot read .xz) and insmod'ed by a kata-agent.service drop-in.
-# Idempotent; the original is kept as <initrd>.orig. Re-run after a kernel update regenerates it.
+# Idempotent; the original is kept as <initrd>.orig. Re-run after a kernel update regenerates it;
+# scripts/kata-image.sh (ac-kata-image.service, at boot) regenerates the image and re-runs this (#1669).
 # Run as root. [verified once: BaileyServ, Fedora 44]
 set -eu
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }

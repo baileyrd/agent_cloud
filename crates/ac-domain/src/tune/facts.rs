@@ -76,6 +76,8 @@ pub struct Kata {
     pub default_maxvcpus: Option<u64>,
     /// The guest initrd's path.
     pub initrd: Option<String>,
+    /// The guest kernel's path.
+    pub kernel: Option<String>,
 }
 
 /// Owner and permission bits of a file.
@@ -151,6 +153,8 @@ pub struct HostFacts {
     pub kvm: Fact<Kvm>,
     /// Whether the guest initrd loads the NIC modules (the `fix-kata-initrd.sh` drop-in).
     pub initrd_net: Fact<bool>,
+    /// Whether the guest kernel Kata boots exists (a kernel update can remove it, #1669).
+    pub kata_kernel: Fact<bool>,
     /// The agent firewall.
     pub firewall: Fact<Firewall>,
     /// The tokens file.
@@ -183,6 +187,7 @@ impl HostFacts {
             gateway: s(why),
             kvm: s(why),
             initrd_net: s(why),
+            kata_kernel: s(why),
             firewall: s(why),
             tokens_mode: s(why),
             allowlist_mode: s(why),
@@ -311,12 +316,13 @@ pub fn env_file(text: &str) -> Env {
 }
 
 /// The keys of [`Kata`], as they appear in the configuration.
-pub const KATA_KEYS: [&str; 5] = [
+pub const KATA_KEYS: [&str; 6] = [
     "default_memory",
     "default_vcpus",
     "default_maxmemory",
     "default_maxvcpus",
     "initrd",
+    "kernel",
 ];
 
 /// The line range (start, end) of the first `[hypervisor.*]` table: from its header line to the
@@ -366,6 +372,11 @@ pub fn kata(toml: &str) -> Result<Kata, String> {
             "initrd" if kata.initrd.is_some() => return Err("initrd is set twice".into()),
             "initrd" => {
                 kata.initrd = Some(value.to_owned());
+                continue;
+            }
+            "kernel" if kata.kernel.is_some() => return Err("kernel is set twice".into()),
+            "kernel" => {
+                kata.kernel = Some(value.to_owned());
                 continue;
             }
             _ => continue,
@@ -493,6 +504,7 @@ mod tests {
     fn kata_forms() {
         let k = kata(&qemu(
             "initrd = \"/var/cache/kata-containers/kata-containers-initrd.img\"\n\
+             kernel = \"/var/cache/kata-containers/vmlinuz.container\"\n\
              # default_memory = 1\ndefault_memory = 2048\n  default_vcpus=2 # two\n\
              default_maxmemory = \"8192\"\ndefault_maxvcpus = 0",
         ));
@@ -504,6 +516,7 @@ mod tests {
                 default_maxmemory: Some(8192),
                 default_maxvcpus: Some(0),
                 initrd: Some("/var/cache/kata-containers/kata-containers-initrd.img".into()),
+                kernel: Some("/var/cache/kata-containers/vmlinuz.container".into()),
             })
         );
         // Missing keys are Kata's defaults; keys outside the hypervisor table do not count.
@@ -522,6 +535,7 @@ mod tests {
         let dup = kata(&qemu("default_memory = 2048\ndefault_memory = 4096"));
         assert_eq!(dup, Err("default_memory is set twice".into()));
         assert!(kata(&qemu("initrd = \"a\"\ninitrd = \"b\"")).is_err());
+        assert!(kata(&qemu("kernel = \"a\"\nkernel = \"b\"")).is_err());
     }
 
     #[test]

@@ -157,6 +157,21 @@ Phases 0-3 worked with these changes. Each was found by failure; `scripts/m0-smo
 4. **Repair the guest initrd.** Symptom: `timed out connecting to vsock`; booting the initrd by hand shows
    `kata-agent: error while loading shared libraries: libseccomp.so.2`. Run `sudo scripts/fix-kata-initrd.sh`
    and re-run it after any kernel update that regenerates the initrd.
+
+   **Kernel updates (#1669).** Kata boots the host kernel through `/var/cache/kata-containers/vmlinuz.container`,
+   a symlink into `/lib/modules/<version>/`. Once a kernel update removes that version, every create and resume
+   fails with `file /var/cache/kata-containers/vmlinuz.container does not exist`, and nothing regenerates it:
+   Fedora's `kata-osbuilder-generate.service` is only wanted by kubelet. `scripts/kata-image.sh` regenerates the
+   image for the running kernel (`kata-osbuilder.sh -c`) and re-applies `fix-kata-initrd.sh` when needed; it is
+   quick when nothing changed. Run it at every boot, before the gateway:
+   ```sh
+   sudo install -d /usr/local/libexec/agent-cloud
+   sudo install -m 0755 scripts/kata-image.sh scripts/fix-kata-initrd.sh /usr/local/libexec/agent-cloud/
+   sudo install -m 0644 deploy/ac-kata-image.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now ac-kata-image.service
+   ```
+   `ac-ctl doctor` reports a missing guest kernel as an error (`prereq.kata_kernel`), and so does
+   `scripts/post-reboot-check.sh`, which runs it.
 5. **The guest kernel equals the host kernel.** Fedora's package boots the host's own kernel image as the guest
    kernel, so `uname -r` matches. Proof of a VM is the `hypervisor` CPU flag and a fresh uptime, which the
    smoke test checks.

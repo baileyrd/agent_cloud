@@ -1,0 +1,17 @@
+# At boot, before the gateway: make sure Kata has a guest kernel and a patched initrd for the running
+# kernel (#1669). After a kernel update and reboot this regenerates Kata's image and re-applies
+# fix-kata-initrd.sh; on an unchanged host it checks and exits in about a second. A failure does not
+# stop the gateway (no Requires=), but `ac-ctl doctor` (prereq.kata_kernel) and the unit's status show it.
+[Unit]
+Description=agent-cloud: Kata guest image for the running kernel
+Before=ac-gateway.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/agent-cloud/kata-image.sh
+# dracut and the initrd rebuild take a minute or two on a rotational disk.
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

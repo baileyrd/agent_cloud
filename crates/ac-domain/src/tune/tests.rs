@@ -43,6 +43,7 @@ fn this_host() -> HostFacts {
             default_maxmemory: Some(8192),
             default_maxvcpus: Some(0),
             initrd: Some("/var/cache/kata-containers/kata-containers-initrd.img".into()),
+            kernel: Some("/var/cache/kata-containers/vmlinuz.container".into()),
         }),
         gateway: Fact::Known(env(&[
             ("AC_IMAGE", "localhost/agent-shell:dev"),
@@ -51,6 +52,7 @@ fn this_host() -> HostFacts {
         ])),
         kvm: Fact::Known(Kvm::Usable),
         initrd_net: Fact::Known(true),
+        kata_kernel: Fact::Known(true),
         firewall: Fact::Known(Firewall {
             chains: vec![Some(3), Some(3), Some(1)],
             zone: AGENTS_ZONE.into(),

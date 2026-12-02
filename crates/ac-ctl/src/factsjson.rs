@@ -68,6 +68,7 @@ pub fn to_json(f: &HostFacts) -> Value {
                 ("default_maxmemory", n(k.default_maxmemory)),
                 ("default_maxvcpus", n(k.default_maxvcpus)),
                 ("initrd", k.initrd.as_deref().map(Value::from)),
+                ("kernel", k.kernel.as_deref().map(Value::from)),
             ]
             .into_iter()
             .filter_map(|(key, v)| Some((key.to_owned(), v?))),
@@ -129,6 +130,10 @@ pub fn to_json(f: &HostFacts) -> Value {
         (
             "initrd_net".to_owned(),
             fact(&f.initrd_net, |b| Value::from(*b)),
+        ),
+        (
+            "kata_kernel".to_owned(),
+            fact(&f.kata_kernel, |b| Value::from(*b)),
         ),
         ("firewall".to_owned(), fact(&f.firewall, firewall)),
         ("tokens_mode".to_owned(), fact(&f.tokens_mode, mode)),
@@ -215,6 +220,7 @@ fn kata_of(v: &Value) -> Option<Kata> {
         default_maxmemory: n("default_maxmemory")?,
         default_maxvcpus: n("default_maxvcpus")?,
         initrd: v.get("initrd").and_then(Value::as_str).map(str::to_owned),
+        kernel: v.get("kernel").and_then(Value::as_str).map(str::to_owned),
     })
 }
 
@@ -289,6 +295,7 @@ pub fn from_json(text: &str) -> Result<HostFacts, String> {
             [Kvm::Usable, Kvm::NoAccess],
         ),
         initrd_net: read(json, "initrd_net", Value::as_bool)?,
+        kata_kernel: read(json, "kata_kernel", Value::as_bool)?,
         firewall: read(json, "firewall", firewall_of)?,
         tokens_mode: read(json, "tokens_mode", mode_of)?,
         allowlist_mode: read(json, "allowlist_mode", mode_of)?,
@@ -320,6 +327,7 @@ mod tests {
             gateway: Fact::Known([("AC_X".to_owned(), "1".to_owned())].into()),
             kvm: Fact::Known(Kvm::NoAccess),
             initrd_net: Fact::Invalid("broken".into()),
+            kata_kernel: Fact::Known(false),
             firewall: Fact::Known(Firewall {
                 chains: vec![Some(3), None, Some(1)],
                 zone: "acbr0|3128/tcp|".into(),

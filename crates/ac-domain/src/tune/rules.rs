@@ -268,6 +268,14 @@ pub const RULES: &[RuleDoc] = &[
               /usr/share/kata-containers/defaults/configuration.toml /etc/kata-containers/configuration.toml",
     },
     RuleDoc {
+        id: "prereq.kata_kernel",
+        rule: "the guest kernel Kata boots (its `kernel` setting) exists",
+        evidence: "install.md Fedora note 4; #1669: a kernel update removed the kernel \
+                   vmlinuz.container pointed at, and no agent could start or resume",
+        fix: "sudo scripts/kata-image.sh (regenerates Kata's image for the running kernel, then \
+              fix-kata-initrd.sh); install ac-kata-image.service to do it at every boot",
+    },
+    RuleDoc {
         id: "prereq.initrd_net",
         rule: "the guest initrd has the kata-agent drop-in that loads virtio_net",
         evidence: "install.md Fedora note 4; scripts/fix-kata-initrd.sh",
@@ -854,6 +862,19 @@ fn prerequisites(f: &HostFacts) -> Vec<Finding> {
             "present",
             |_| "present".into(),
             |_| Ok(()),
+        ),
+        prereq(
+            "prereq.kata_kernel",
+            "guest kernel",
+            &f.kata_kernel,
+            "present",
+            |has| if *has { "present" } else { "missing" }.into(),
+            |has| {
+                has.then_some(()).ok_or_else(|| {
+                    "missing: no agent can start or resume (sudo scripts/kata-image.sh, #1669)"
+                        .into()
+                })
+            },
         ),
         prereq(
             "prereq.initrd_net",

@@ -76,6 +76,8 @@ pub struct Kata {
     pub default_maxvcpus: Option<u64>,
     /// The guest initrd's path.
     pub initrd: Option<String>,
+    /// The guest kernel's path.
+    pub kernel: Option<String>,
 }
 
 /// Owner and permission bits of a file.
@@ -151,6 +153,8 @@ pub struct HostFacts {
     pub kvm: Fact<Kvm>,
     /// Whether the guest initrd loads the NIC modules (the `fix-kata-initrd.sh` drop-in).
     pub initrd_net: Fact<bool>,
+    /// Whether the guest kernel Kata boots exists (a kernel update can remove it, #1669).
+    pub kata_kernel: Fact<bool>,
     /// The agent firewall.
     pub firewall: Fact<Firewall>,
     /// The tokens file.
@@ -183,6 +187,7 @@ impl HostFacts {
             gateway: s(why),
             kvm: s(why),
             initrd_net: s(why),
+            kata_kernel: s(why),
             firewall: s(why),
             tokens_mode: s(why),
             allowlist_mode: s(why),
@@ -311,12 +316,13 @@ pub fn env_file(text: &str) -> Env {
 }
 
 /// The keys of [`Kata`], as they appear in the configuration.
-pub const KATA_KEYS: [&str; 5] = [
+pub const KATA_KEYS: [&str; 6] = [
     "default_memory",
     "default_vcpus",
     "default_maxmemory",
     "default_maxvcpus",
     "initrd",
+    "kernel",
 ];
 
 /// The line range (start, end) of the first `[hypervisor.*]` table: from its header line to the
@@ -339,6 +345,71 @@ pub fn kata_assignment(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim().trim_matches('"')))
 }
 
+/// A TOML string value at the start of `raw` (what follows `key =`): a basic string (`"..."`, with
+/// its escapes decoded) or a literal one (`'...'`, taken as written), then nothing but spaces and an
+/// optional comment. Paths in Kata's configuration are strings, so a bare word is an error.
+pub fn toml_string(raw: &str) -> Result<String, String> {
+    let raw = raw.trim_start();
+    let (value, rest) = if let Some(body) = raw.strip_prefix('\'') {
+        let end = body
+            .find('\'')
+            .ok_or_else(|| format!("unterminated string: {raw}"))?;
+        (body[..end].to_owned(), &body[end + 1..])
+    } else if let Some(body) = raw.strip_prefix('"') {
+        basic_string(body).ok_or_else(|| format!("bad string: {raw}"))?
+    } else {
+        return Err(format!("not a quoted string: {raw}"));
+    };
+    let rest = rest.trim_start();
+    if rest.is_empty() || rest.starts_with('#') {
+        Ok(value)
+    } else {
+        Err(format!("unexpected {rest:?} after the string"))
+    }
+}
+
+/// The body of a TOML basic string up to its closing quote, decoded, and what follows it.
+fn basic_string(body: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &body[i + 1..])),
+            '\\' => {
+                let (_, e) = chars.next()?;
+                let simple = match e {
+                    'b' => Some('\u{8}'),
+                    't' => Some('\t'),
+                    'n' => Some('\n'),
+                    'f' => Some('\u{c}'),
+                    'r' => Some('\r'),
+                    'e' => Some('\u{1b}'),
+                    '"' => Some('"'),
+                    '\\' => Some('\\'),
+                    _ => None,
+                };
+                if let Some(s) = simple {
+                    out.push(s);
+                    continue;
+                }
+                let digits = match e {
+                    'x' => 2,
+                    'u' => 4,
+                    'U' => 8,
+                    _ => return None,
+                };
+                let hex: String = (0..digits)
+                    .map(|_| chars.next().map(|(_, h)| h))
+                    .collect::<Option<_>>()?;
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            c if c.is_control() && c != '\t' => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
 /// [`Kata`] from a Kata `configuration.toml`: the first `[hypervisor.*]` table only. Takes
 /// `key = 4096`, `key=4096 # note` and `key = "4096"`; commented-out lines are not settings. A
 /// number that is not a non-negative integer, or a key set twice in the table (TOML, and so
@@ -358,6 +429,12 @@ pub fn kata(toml: &str) -> Result<Kata, String> {
                 .parse::<u64>()
                 .map_err(|_| format!("{key} = {value:?} is not a whole number"))
         };
+        // A path is a TOML string: decode it from the raw line, not from `value`, whose quotes
+        // were only trimmed (a literal 'path' kept its quotes; #1669 review).
+        let path = || {
+            let raw = line.split_once('=').map_or("", |(_, r)| r);
+            toml_string(raw).map_err(|e| format!("{key}: {e}"))
+        };
         let (slot, parsed) = match key {
             "default_memory" => (&mut kata.default_memory, number()?),
             "default_vcpus" => (&mut kata.default_vcpus, number()?),
@@ -365,7 +442,12 @@ pub fn kata(toml: &str) -> Result<Kata, String> {
             "default_maxvcpus" => (&mut kata.default_maxvcpus, number()?),
             "initrd" if kata.initrd.is_some() => return Err("initrd is set twice".into()),
             "initrd" => {
-                kata.initrd = Some(value.to_owned());
+                kata.initrd = Some(path()?);
+                continue;
+            }
+            "kernel" if kata.kernel.is_some() => return Err("kernel is set twice".into()),
+            "kernel" => {
+                kata.kernel = Some(path()?);
                 continue;
             }
             _ => continue,
@@ -493,6 +575,7 @@ mod tests {
     fn kata_forms() {
         let k = kata(&qemu(
             "initrd = \"/var/cache/kata-containers/kata-containers-initrd.img\"\n\
+             kernel = \"/var/cache/kata-containers/vmlinuz.container\"\n\
              # default_memory = 1\ndefault_memory = 2048\n  default_vcpus=2 # two\n\
              default_maxmemory = \"8192\"\ndefault_maxvcpus = 0",
         ));
@@ -504,6 +587,7 @@ mod tests {
                 default_maxmemory: Some(8192),
                 default_maxvcpus: Some(0),
                 initrd: Some("/var/cache/kata-containers/kata-containers-initrd.img".into()),
+                kernel: Some("/var/cache/kata-containers/vmlinuz.container".into()),
             })
         );
         // Missing keys are Kata's defaults; keys outside the hypervisor table do not count.
@@ -522,6 +606,49 @@ mod tests {
         let dup = kata(&qemu("default_memory = 2048\ndefault_memory = 4096"));
         assert_eq!(dup, Err("default_memory is set twice".into()));
         assert!(kata(&qemu("initrd = \"a\"\ninitrd = \"b\"")).is_err());
+        assert!(kata(&qemu("kernel = \"a\"\nkernel = \"b\"")).is_err());
+    }
+
+    #[test]
+    fn kata_paths_are_toml_strings() {
+        let kernel = |line: &str| kata(&qemu(line)).map(|k| k.kernel);
+        let want = Ok(Some(
+            "/var/cache/kata-containers/vmlinuz.container".to_owned(),
+        ));
+        // Basic and literal strings, with spaces, without, and with a comment after.
+        for line in [
+            "kernel = \"/var/cache/kata-containers/vmlinuz.container\"",
+            "kernel = '/var/cache/kata-containers/vmlinuz.container'",
+            "kernel='/var/cache/kata-containers/vmlinuz.container' # the host's",
+            "  kernel = \"/var/cache/kata-containers/vmlinuz.container\"  # note",
+        ] {
+            assert_eq!(kernel(line), want, "{line}");
+        }
+        // The same for initrd.
+        let k = kata(&qemu("initrd = '/i/kata.img'")).map(|k| k.initrd);
+        assert_eq!(k, Ok(Some("/i/kata.img".into())));
+        // A literal string takes backslashes as written; a basic one decodes its escapes.
+        assert_eq!(
+            kernel(r"kernel = 'C:\k\vmlinuz'"),
+            Ok(Some(r"C:\k\vmlinuz".into()))
+        );
+        assert_eq!(
+            kernel(r#"kernel = "/k\"q\\v\u00e9""#),
+            Ok(Some("/k\"q\\v\u{e9}".into()))
+        );
+        // Absent key: no path, nothing to check (collect then skips the kernel fact).
+        assert_eq!(kernel("default_memory = 2048"), Ok(None));
+        assert_eq!(kernel("# kernel = '/commented/out'"), Ok(None));
+        // Not a string, unterminated, trailing text, a bad escape: refused, not guessed.
+        for bad in [
+            "kernel = /bare/path",
+            "kernel = '/open",
+            "kernel = \"/open",
+            "kernel = '/a' '/b'",
+            r#"kernel = "/a\qb""#,
+        ] {
+            assert!(kernel(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

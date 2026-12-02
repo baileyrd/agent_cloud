@@ -897,6 +897,18 @@ mod tests {
             collected(&h, Scope::Full).kata_kernel,
             Fact::Skipped(_)
         ));
+        // A TOML literal string names the same file (#1669 review): found, not "'/path'".
+        h.files.insert(
+            "/etc/kata-containers/configuration.toml".into(),
+            format!("[hypervisor.qemu]\ninitrd = '{INITRD}'\nkernel = '{KERNEL}'\n"),
+        );
+        h.stats.insert(KERNEL.into(), file_stat(0, 0o644));
+        let f = collected(&h, Scope::Full);
+        assert_eq!(f.kata_kernel, Fact::Known(true));
+        assert_eq!(
+            f.kata.known().and_then(|k| k.kernel.clone()),
+            Some(KERNEL.into())
+        );
         // Without its size the host cannot be judged at all.
         h.files.remove(Path::new("/proc/meminfo"));
         assert!(collect(&h, &paths(), Scope::Settings).is_err());

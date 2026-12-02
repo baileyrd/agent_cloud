@@ -68,11 +68,11 @@ figure to use.**
 | Disk: new agent | 0 KiB writable layer and empty workspace | 3 |
 | Disk: a1 / a2 after a few days of use | 38 / 28 MiB | 1 |
 
-**Guest memory is never returned.** Memory a guest has touched stays allocated on the host until the VM stops,
-because there is no balloon, free page reporting or virtio-mem (`enable_virtio_mem = false`; ADR-032 proposes
-free page reporting, measured below). The guest's page
-cache counts as touched. A long-running agent therefore tends toward `default_memory` plus ~150 MiB. Pause
-(which stops the VM) and resume reset it.
+**Guest memory comes back once freed (ADR-032, on BaileyServ since 2026-12-02).** With
+`reclaim_guest_freed_memory = true` and `virtio_balloon` loaded by `scripts/fix-kata-initrd.sh`, a guest reports
+pages it frees and the host gets them back within about 30 s (measured below). Without both, memory a guest has
+touched stays allocated on the host until the VM stops. Pages still in use, the guest's page cache included,
+stay: a busy agent still tends toward `default_memory` plus ~150 MiB. Pause (which stops the VM) and resume reset it.
 
 **Guest RAM lives in `/dev/shm`.** Kata starts QEMU with `memory-backend-file,mem-path=/dev/shm,share=on`, which
 virtio-fs needs. The total memory that all running guests have touched cannot exceed `/dev/shm`, 11.7 GiB during
@@ -582,6 +582,10 @@ QEMU RSS and `/dev/shm` used. The guest's own used memory was 215–231 MiB at e
   correct and conservative. The memory that comes back is headroom it does not count. `memory.max`
   (ADR-023) is unchanged, and charges fall when pages are reported, so an agent is less likely to reach it.
 - Not measured: the CPU cost of reporting under a real build, or a long-running build agent over hours.
+- Rollout check (2026-12-02, BaileyServ, kernel 7.3.6, Kata 3.26.0): after re-running `fix-kata-initrd.sh` and
+  setting the key, a fresh agent's QEMU had `free-page-reporting=on` and the guest listed `virtio_balloon`.
+  1500 MiB touched then freed: cgroup 362 → 1862 → 378 MiB within 30 s (QEMU RSS 402 → 1892 → 414), flat at
+  +60 s and +90 s.
 
 ## Not measured
 
@@ -589,7 +593,7 @@ QEMU RSS and `/dev/shm` used. The guest's own used memory was 215–231 MiB at e
 - Builds other than this repo's Rust build: npm, C++ or bigger Rust projects with heavier links. The
   conclusion that 2048 MiB is enough holds only for builds of this size.
 - Real builds on an SSD; hours-long growth in a build agent; many builds of different projects in one agent.
-- Memory give-back: a build agent keeps its peak until it is paused.
+- Memory give-back under a real build: measured only with a synthetic 1500 MiB touch and free (ADR-032).
 - Claude Code's own memory in several agents at once. Up to 3 jobs ran together (2026-10-24), but per-agent
   memory was not sampled; the model adds a1's single-job peak to each agent.
 - A job gate that holds a third build. A PSI limit of 10 is only a replay of the 20 runs' curves, and was

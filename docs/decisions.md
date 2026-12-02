@@ -1686,7 +1686,9 @@ paste it into the wrong place, just as with the CLI.
 API; showing a backup's file list (a stream cannot be browsed, ADR-021).
 
 ## ADR-032: Guests return freed memory through free page reporting
-**Status:** proposed (2026-11-26). Mill Board card #478. Measured in docs/sizing.md, "Guests returning memory".
+**Status:** accepted (2026-12-02), rolled out on BaileyServ and verified live: a fresh agent touched then freed
+1500 MiB and its cgroup went 1862 → 378 MiB within 30 s. Proposed 2026-11-26, Mill Board card #478. Measured in
+docs/sizing.md, "Guests returning memory".
 **Context:** a guest keeps every page it has ever touched, so a long-lived agent holds its peak until it is
 paused. Kata offers two options: free page reporting (`reclaim_guest_freed_memory`, the balloon's
 `free-page-reporting=on`) and virtio-mem (`enable_virtio_mem`).

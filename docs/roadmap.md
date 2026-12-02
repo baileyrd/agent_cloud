@@ -77,7 +77,7 @@ items below in scope (R5). This file records what shipped and how it was verifie
   ladder (ADR-012; verified 2026-10-22)
 - [x] Admission control: no create or resume beyond what `/dev/shm` holds; `/dev/shm` sized MemTotal − 8 GiB
   (ADR-012; verified 2026-10-22)
-- [ ] Guests never return memory: try free page reporting or virtio-mem
+- [x] Guests never return memory: free page reporting on (ADR-032, verified on BaileyServ 2026-12-02)
 - [x] Real-build measurement (`scripts/real-build-bench.sh`, 2026-10-22). This repo's release and test builds
   peak at 314 MiB used at 1 vCPU (468 MiB at 2), with ≥ 65% of a 2048 MiB guest free, so per-agent memory
   classes are not needed for builds of this size. With 2 or 3 builds at once, CPU is the limit

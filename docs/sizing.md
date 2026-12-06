@@ -227,6 +227,57 @@ and 3).
 
 The RAM column assumes `/dev/shm` = MemTotal − 8 GiB (ADR-012).
 
+## Bigger builds (#1059)
+
+Measured on 2026-12-05 with [`scripts/real-build-bench.sh`](../scripts/real-build-bench.sh) `--repo` (and `--cmd`
+for C++); raw data in `/var/tmp/ac-rb-20261205-*/`. Settings as deployed: `default_memory` 2048,
+`AC_AGENT_MEMORY_MIB` 2560 (the sandbox's `memory.max`, ADR-023), free page reporting on (ADR-032). Image:
+the shipped one plus Fedora's gcc/g++ 16.2, cmake 4.3, rust/cargo 1.100, and OpenSSL/curl/zlib headers.
+
+**Workloads.** Each is one cold run (host page cache dropped before the boot and before the build).
+- *nushell 0.117.0* (Rust): `cargo build --release --workspace --offline --locked`. 46 workspace members, 1,023
+  packages (986 vendored crates, 1.4 GiB of sources), release profile `opt-level = "s"` with thin LTO. That is
+  about 25 times this repo's dependency count.
+- *CMake 4.5.1* (C++): `cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_USE_OPENSSL=OFF`, then
+  `cmake --build build -j$(nproc)`, in a fresh copy of the sources each run. Its bundled libraries (curl,
+  libarchive, zlib and others) are built too.
+
+| Build | Guest (visible) | vCPUs | Result | Wall (s) | Guest used peak (MiB) | Min MemAvailable | Biggest process (MiB) | VM PSS peak / end (MiB) |
+|---|---|---|---|---|---|---|---|---|
+| CMake | 2048 (1885) | 1 | ok | 2387 | 790 | 864 (46%) | cc1plus 739 | 1486 / 1443 |
+| CMake | 2048 (1885) | 2 | ok | 1549 | 1165 | 489 (26%) | cc1plus 733 | 1910 / 1798 |
+| nushell | 2048 (1885) | 1 | **guest OOM** at 1531 s | - | 1753 | 0 | rustc 1562 | 1921 / 1655 |
+| nushell | 2048 (1885) | 2 | **guest OOM** at 1102 s | - | 1692 | 27 (1%) | rustc 1297 | 2125 / 1826 |
+| nushell | 3072 (2890) | 2 | **guest OOM** at 1106 s | - | 2720 | 0 | rustc 1758 | 2945 / 2611 |
+| nushell | 4096 (3898) | 2 | stopped by the bench's host guard at 1147 s (memory PSI full 11.8 > 10) | - | - | - | - | - |
+
+- **2048 holds for C++ and for this repo, not for a large Rust workspace.** CMake's biggest compiler process
+  was ~740 MiB and left at least 26% of the guest free. nushell's release build was OOM-killed in the guest
+  (exit 101, one `oom_kill`) at 2048 with 1 or 2 vCPUs and at 3072 with 2. A single rustc reached 1.3 to
+  1.8 GiB, late in the build where thin LTO and the big crates are. At 4096 it got further (1,147 s against
+  ~1,100 s) before the run was stopped, still near its limit.
+- **The sandbox's `memory.max` binds before the guest does.** In every nushell run the sandbox cgroup sat at
+  its limit (2560, 3584 and 4608 MiB: the run raises `AC_AGENT_MEMORY_MIB` to the guest plus 512). The guest's
+  RAM was 2.0, 2.9 and 3.9 GiB of `/dev/shm`, and virtiofsd's page cache took the rest. The kernel then swapped
+  77 to 244 MiB of that agent's guest RAM to zram. At 2048 and 3072 the host never noticed (MemAvailable stayed
+  above 18 GiB). At 4096 the swapping showed in host memory PSI and the bench stopped the run. The bench's swap
+  limit was raised (`SWAP_PAGES_S=65536`) so these runs could get that far; the default 256 pages/s stopped the
+  first nushell run at 2048 after ~13 minutes.
+- **Free page reporting gives memory back after a build.** The VM's PSS fell 265 to 335 MiB from its peak by the
+  end of each nushell run and 40 to 110 MiB after CMake, where the 2026-10-22 runs (before ADR-032) never fell.
+- *Side finding:* CMake's configure failed at 1 vCPU in 2 of 3 runs ("The C++ compiler does not support C++11"):
+  its `unique_ptr`, `make_unique` and `filesystem` probes compiled (exit code 0) but were counted as unsupported.
+  It passed at 2 vCPUs and on the third try at 1. It looks like a CMake probe that reads compiler output, not a
+  memory limit. Not investigated further.
+
+**Verdict.** Keep `default_memory = 2048` as the default: Claude Code, this repo's builds and a medium C++
+build fit with room to spare. A large Rust workspace with LTO needs a bigger agent: more than 4 GiB at 2 vCPUs,
+and more than 2 GiB even at 1. Two ways to give it one:
+- a per-agent memory class (for example `{"memory_mib": 6144}` at create, admitted against `/dev/shm` like
+  any other agent, with `memory.max` raised to match);
+- or, inside a 2048 agent, `CARGO_BUILD_JOBS=1` and `CARGO_PROFILE_RELEASE_LTO=false`, which trade build time
+  for peak memory. That was not measured here.
+
 ## Concurrency staircase (run 11:31, 1 run per step)
 
 All agents ran the load at once. "Per agent" figures give min–max across the agents.
@@ -282,8 +333,9 @@ the host.
   of a 2048 MiB guest still available ([Real builds](#real-builds)).
 - **Proposal: `default_memory = 2048`.** That admits 7 agents here instead of 3. 3072 and 4096 changed neither
   the build time nor its memory use.
-- Claude Code's own install documentation still asks for 4 GB. Builds much bigger than this repo were not
-  measured: those, and not Claude Code, are the reason to keep more.
+- Claude Code's own install documentation still asks for 4 GB. A medium C++ build (CMake) fits in 2048; a
+  large Rust workspace with LTO (nushell) does not, even at 4096 ([Bigger builds](#bigger-builds-1059)). Give
+  those agents more memory instead of raising the default.
 
 **vCPUs. Proposal: `default_vcpus = 2`.**
 - A build is ~40% faster with 2 vCPUs (release 52 s against 86 s warm), and 2 builds at once still finish

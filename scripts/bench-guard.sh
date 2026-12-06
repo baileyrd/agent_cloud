@@ -11,7 +11,9 @@ ENV=/etc/agent-cloud/gateway.env
 CORES=$(nproc)
 CLK=$(getconf CLK_TCK)
 MEM_FLOOR_KIB=$((3 * 1024 * 1024 / 2))  # 1.5 GiB
-SWAP_PAGES_S=256                        # pswpin+pswpout per second (1 MiB/s at 4 KiB pages)
+# pswpin+pswpout per second (1 MiB/s at 4 KiB pages). Overridable for a run that means to watch an agent
+# reach its own memory.max (AC_AGENT_MEMORY_MIB, ADR-023), where the kernel swaps that sandbox's guest RAM (#1059).
+SWAP_PAGES_S=${SWAP_PAGES_S:-256}
 val() { sed -n "s/^$1=//p" "$ENV" 2>/dev/null | tail -n 1; }
 
 now() { echo "$EPOCHREALTIME"; }
@@ -170,13 +172,23 @@ gw_restart() {
     echo "  ac-gateway restarted, answering after ${i} s; AC_IMAGE=$(gw_image)"
     echo "  capacity: $(api GET /capacity)"
 }
-# HEAD of $REPO plus vendored dependencies in $SRC (/var/tmp/$EXEC_TAG-src.*), made as the sudo user
-# (their cargo cache, offline).
+# HEAD of $BUILD_REPO (default $REPO) plus vendored dependencies in $SRC (/var/tmp/$EXEC_TAG-src.*), made as
+# the sudo user (their cargo cache, offline). The vendor settings are appended to the repo's own
+# .cargo/config.toml if it has one. BUNDLE_VENDOR=0: the sources only, for a build that is not cargo
+# and needs nothing from the network (#1059).
 bundle() {
+    local from=${BUILD_REPO:-$REPO}
     SRC=$(runuser -u "$SUDO_USER" -- mktemp -d "/var/tmp/$EXEC_TAG-src.XXXXXX") || return 1
+    if [ "${BUNDLE_VENDOR:-1}" = 0 ]; then
+        runuser -u "$SUDO_USER" -- sh -c 'git -C "$1" archive HEAD | tar -x -C "$2"' sh "$from" "$SRC" ||
+            { echo "source bundle: git archive of $from failed"; return 1; }
+        echo "sources: $(du -sm "$SRC" | cut -f1) MiB, nothing vendored"
+        return 0
+    fi
     runuser -u "$SUDO_USER" -- sh -c 'git -C "$1" archive HEAD | tar -x -C "$2" && cd "$2" &&
-        cargo vendor --offline --locked vendor > config.toml 2> vendor.log && mkdir .cargo && mv config.toml .cargo/' \
-        sh "$REPO" "$SRC" || { echo "source bundle: $(tail -n 3 "$SRC/vendor.log" 2>/dev/null)"; return 1; }
+        cargo vendor --offline --locked vendor > .vendor.toml 2> vendor.log && mkdir -p .cargo &&
+        cat .vendor.toml >> .cargo/config.toml && rm .vendor.toml' \
+        sh "$from" "$SRC" || { echo "source bundle: $(tail -n 3 "$SRC/vendor.log" 2>/dev/null)"; return 1; }
     echo "sources: $(du -sm "$SRC" | cut -f1) MiB, $(ls "$SRC/vendor" | wc -l) vendored crates"
 }
 drop_caches() { sync; echo 3 > /proc/sys/vm/drop_caches; }

@@ -2,16 +2,22 @@
 # What a real build needs in an agent: guest memory, vCPUs, and its cost to the host.
 #   sudo scripts/real-build-bench.sh matrix [--sizes "2048 3072 4096"] [--vcpus 1] [--reps 3]
 #   sudo scripts/real-build-bench.sh concurrent --sizes MB [--vcpus 1] [--max-n 3] [--reps 2]
+#   either one also takes [--repo DIR] [--kinds "release test"] [--cmd 'SHELL COMMAND']
 # The build is this repo at HEAD: `cargo build --release` and `cargo test --no-run`, both --workspace
 # --offline --locked, from a clean target dir each time. Sources and `cargo vendor` output (made as the
 # sudo user, offline, from their cargo cache) are copied into the workspace; the egress allowlist is
 # not touched, and the agents need no network.
+# --repo: another git checkout the sudo user owns, at its HEAD, instead of this repo (#1059). For a cargo
+# workspace run `cargo fetch --locked` in it first, so vendoring works offline. --kinds: which of the two
+# cargo builds to run (concurrent runs the first). --cmd: not cargo: each run copies the sources (nothing
+# vendored) to a fresh /workspace/run and runs `sh -c CMD` there, e.g. a CMake build; it must need no
+# network, and the image must have its toolchain.
 # matrix: per size, a fresh rb-1 runs the release build --reps times, then the test build --reps
 # times; the host page cache is dropped before boot and before the first build (the cold run).
 # concurrent: rb-1 and rb-2 run the release build at once, --reps times; then rb-1..rb-3 if N=2 left
 # headroom (one more VM's peak PSS above the 1.5 GiB floor plus 1 GiB, io PSI full below 60).
 # The agents come from a measurement-only image with a toolchain (the shipped image is unchanged):
-#   printf 'FROM localhost/agent-shell:dev\nUSER root\nRUN env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy dnf install -y --setopt=install_weak_deps=False gcc rust cargo && dnf clean all\nUSER agent\n' |
+#   printf 'FROM localhost/agent-shell:dev\nUSER root\nRUN env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make cmake rust cargo && dnf clean all\nUSER agent\n' |
 #       podman build -t agent-shell:bench-build -f - .
 #   podman save localhost/agent-shell:bench-build | sudo ctr -n agents images import -
 # For the run the gateway creates agents from it (a drop-in under /run, so a reboot also undoes it), and
@@ -23,7 +29,7 @@
 # per-run table: /var/tmp/ac-rb-<date>/ (runs.csv, host.csv, pss.csv; guest samples in build-*.mem.csv).
 # Exit: 0 done, 3 a threshold ended the run, 2 setup error, 1 cleanup left something behind.
 set -u
-STAGE=${1:-} SIZES= VCPUS=1 REPS= MAX_N=3 ARGS="$*"
+STAGE=${1:-} SIZES= VCPUS=1 REPS= MAX_N=3 ARGS="$*" BUILD_REPO= KINDS="release test" BUILD_CMD=
 shift
 while [ $# -gt 0 ]; do
     case $1 in
@@ -31,6 +37,9 @@ while [ $# -gt 0 ]; do
         --vcpus) VCPUS=$2; shift ;;
         --reps) REPS=$2; shift ;;
         --max-n) MAX_N=$2; shift ;;
+        --repo) BUILD_REPO=$2; shift ;;
+        --kinds) KINDS=$2; shift ;;
+        --cmd) BUILD_CMD=$2; shift ;;
         *) STAGE= ; break ;;
     esac
     shift
@@ -42,14 +51,22 @@ case $STAGE in
 esac
 [ -n "$STAGE" ] || { sed -n '3,4p' "$0" | sed 's/^# *//' >&2; exit 2; }
 case $SIZES$VCPUS$REPS$MAX_N in *[!0-9\ ]*) echo "numbers only" >&2; exit 2 ;; esac
+if [ -n "$BUILD_CMD" ]; then
+    KINDS=cmd BUNDLE_VENDOR=0
+else
+    for k in $KINDS; do case $k in release|test) ;; *) echo "--kinds: release, test or both" >&2; exit 2 ;; esac; done
+    [ -n "$KINDS" ] || { echo "--kinds: release, test or both" >&2; exit 2; }
+fi
 
 IMAGE=localhost/agent-shell:bench-build
 ALLOW=/etc/agent-cloud/egress-allow.txt
 DROPIN=/run/systemd/system/ac-gateway.service.d/zz-real-build-bench.conf
 IMGENV=/run/ac-real-build-bench.env
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+BUILD_REPO=${BUILD_REPO:-$REPO}
+[ -d "$BUILD_REPO/.git" ] || { echo "--repo $BUILD_REPO: not a git checkout" >&2; exit 2; }
 EXEC_TAG=rb
-LOUD_PHASES="build create"  # create: boots read the image cold (caches dropped)
+LOUD_PHASES="build create bundle"  # create: boots read the image cold (caches dropped); bundle: a big --repo
 . "$(dirname "$0")/bench-guard.sh" || exit 2
 [ "$(id -u)" = 0 ] || { echo "run as root (ctr, smaps_rollup, the tokens file, the Kata config)" >&2; exit 2; }
 [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] || { echo "run through sudo: cargo vendor runs as you" >&2; exit 2; }
@@ -90,7 +107,8 @@ sha256sum "$ALLOW" > "$OUT/allow.sha256" || exit 2
     echo "running tasks: $(ctr -n "$NS" tasks ls -q | tr '\n' ' ')"
     ctr -n "$NS" images ls | awk 'NR == 1 || /agent-shell/' | awk '{ print $1, $2, $4, $5 }'
     echo "egress allowlist: $(cut -c1-16 "$OUT/allow.sha256")..."
-    echo "repo HEAD $(runuser -u "$SUDO_USER" -- git -C "$REPO" rev-parse HEAD)"
+    echo "repo $BUILD_REPO HEAD $(runuser -u "$SUDO_USER" -- git -C "$BUILD_REPO" rev-parse HEAD)"
+    echo "builds: $KINDS${BUILD_CMD:+: $BUILD_CMD}"
 } | tee "$OUT/baseline.txt"
 
 echo "idle 0" > "$OUT/phase"
@@ -109,7 +127,13 @@ use_image() {
     systemctl daemon-reload
 }
 # kata_set <MiB> <vcpus>: from the backup, then restart the gateway so admission reads it.
+# AC_AGENT_MEMORY_MIB (ADR-023) must cover the guest plus 128 MiB or the gateway refuses to start: a size above
+# it raises the run's limit to the size plus 512 (2560 for 2048, as gateway.env has it), in the same drop-in.
 kata_set() {
+    local lim
+    lim=$(val AC_AGENT_MEMORY_MIB)
+    { echo "AC_IMAGE=$IMAGE"
+      [ -z "$lim" ] || [ "$lim" -ge $(($1 + 512)) ] || echo "AC_AGENT_MEMORY_MIB=$(($1 + 512))"; } > "$IMGENV"
     sed -e "s/^default_memory = $MEM0\$/default_memory = $1/" -e "s/^default_vcpus = $VCPU0\$/default_vcpus = $2/" \
         "$OUT/configuration.toml.orig" > "$OUT/configuration.toml.run"
     cat "$OUT/configuration.toml.run" > "$KATA"
@@ -138,13 +162,20 @@ restore() {
 
 # --- the build -----------------------------------------------------------------------------------
 BUILD=$OUT/build.py
+[ -z "$BUILD_CMD" ] || printf '%s\n' "$BUILD_CMD" > "$OUT/cmd"
 cat > "$BUILD" <<'PY'
 import os, resource, shutil, subprocess, sys, threading, time
 
 kind, rep = sys.argv[1], sys.argv[2]
 SRC, LOG = "/workspace/src", f"/workspace/.bench/{kind}-{rep}"
-CMD = {"release": ["cargo", "build", "--release"], "test": ["cargo", "test", "--no-run"]}[kind]
-CMD += ["--workspace", "--offline", "--locked"]
+if kind == "cmd":  # --cmd: a shell command in a fresh copy of the sources
+    WORK = "/workspace/run"
+    with open("/workspace/.bench/cmd") as f:
+        CMD = ["sh", "-c", f.read()]
+else:
+    WORK = SRC
+    CMD = {"release": ["cargo", "build", "--release"], "test": ["cargo", "test", "--no-run"]}[kind]
+    CMD += ["--workspace", "--offline", "--locked"]
 
 def meminfo():
     with open("/proc/meminfo") as f:
@@ -172,7 +203,12 @@ def top():
             best = (int(s["VmHWM"].split()[0]), s["Name"].split()[0])
     return best
 
-shutil.rmtree(SRC + "/target", ignore_errors=True)  # every run builds everything
+# Every run builds everything: a clean target dir, or for --cmd a fresh copy (not timed).
+if kind == "cmd":
+    shutil.rmtree(WORK, ignore_errors=True)
+    shutil.copytree(SRC, WORK, symlinks=True)
+else:
+    shutil.rmtree(SRC + "/target", ignore_errors=True)
 m0 = meminfo()
 oom0, cg0 = counter("/proc/vmstat", "oom_kill"), counter("/sys/fs/cgroup/memory.events", "oom_kill")
 peak = {"avail": m0["MemAvailable"], "used": 0, "cached": 0, "swap": 0, "top": (0, "-")}
@@ -199,7 +235,7 @@ th.start()
 t = time.monotonic()
 env = dict(os.environ, CARGO_HOME="/workspace/.cargo-home", CARGO_TERM_COLOR="never")
 with open(LOG + ".log", "w") as log:
-    rc = subprocess.call(CMD, cwd=SRC, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
+    rc = subprocess.call(CMD, cwd=WORK, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
 wall = time.monotonic() - t
 done.set()
 th.join()
@@ -212,7 +248,7 @@ print(f"exit={rc} wall_s={wall:.1f} user_s={ru.ru_utime:.0f} sys_s={ru.ru_stime:
       f"swap_peak_mib={mib(peak['swap'])} guest_oom={oom - oom0} cgroup_oom={'na' if cg is None else cg - cg0} cpus={os.cpu_count()}")
 if rc:
     with open(LOG + ".log") as f:
-        print("# " + "# ".join(f.readlines()[-5:]), end="")
+        print("# " + "# ".join(f.readlines()[-25:]), end="")
 PY
 
 # Sources and build.py into the agent's workspace, owned like it. No cp -a: the copies take the
@@ -222,7 +258,8 @@ stage_ws() {
     u=$(stat -c %u "$ws") g=$(stat -c %g "$ws")
     install -d -o "$u" -g "$g" -m 700 "$ws/src" "$ws/.bench" &&
         cp -R --preserve=mode,timestamps "$SRC/." "$ws/src/" && chown -R "$u:$g" "$ws/src" &&
-        install -o "$u" -g "$g" -m 600 "$BUILD" "$ws/.bench/build.py"
+        install -o "$u" -g "$g" -m 600 "$BUILD" "$ws/.bench/build.py" || return 1
+    [ -z "$BUILD_CMD" ] || install -o "$u" -g "$g" -m 600 "$OUT/cmd" "$ws/.bench/cmd"
 }
 create() {  # create <id>: through the API; BOOT = create call to first exec
     local t0 r i=0
@@ -349,7 +386,16 @@ for ((i = 0; i < 60; i++)); do
     [ "$i" -ge 5 ] && awk -v v="$(psi io full)" 'BEGIN { exit !(v < 10) }' && break
 done
 sampler &
+# Vendoring a big --repo (1.4 GiB for #1059's nushell) writes enough to pass the idle io limit on a
+# rotational disk: its own phase, flushed and quiet again before the run goes on.
+echo "bundle 0" > "$OUT/phase"
 bundle || { STOP="source bundle failed"; exit 2; }
+sync
+for ((i = 0; i < 90; i++)); do  # io PSI avg10 lags the flush: back under 10 before the quiet limits apply
+    awk -v v="$(psi io full)" 'BEGIN { exit !(v < 10) }' && break
+    nap 2
+done
+echo "idle 0" > "$OUT/phase"
 use_image || { STOP="drop-in failed"; exit 2; }
 
 # The settle after a purge is phase "purged" (io PSI full limit 80, bench-guard.sh); the first is idle.
@@ -364,7 +410,7 @@ if [ "$STAGE" = matrix ]; then
         echo "create 1" > "$OUT/phase"
         create rb-1 || { STOP="create rb-1 failed"; exit 2; }
         drop_caches  # the first build reads its sources cold
-        for kind in release test; do
+        for kind in $KINDS; do
             for ((rep = 1; rep <= REPS; rep++)); do run_builds matrix "$mem" "$kind" "$rep" rb-1; done
         done
         destroy rb-1 || { STOP="destroy rb-1 failed"; exit 2; }
@@ -391,7 +437,7 @@ else
         echo "create $n" > "$OUT/phase"
         for ((k = 1; k <= n; k++)); do create "rb-$k" || { STOP="create rb-$k failed"; exit 2; }; done
         drop_caches
-        for ((rep = 1; rep <= REPS; rep++)); do run_builds concurrent "$mem" release "$rep" "${AGENTS[@]}"; done
+        for ((rep = 1; rep <= REPS; rep++)); do run_builds concurrent "$mem" "${KINDS%% *}" "$rep" "${AGENTS[@]}"; done
         for a in "${AGENTS[@]}"; do destroy "$a" || { STOP="destroy $a failed"; exit 2; }; done
         AGENTS=() SETTLE=purged
     done

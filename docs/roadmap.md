@@ -84,7 +84,9 @@ items below in scope (R5). This file records what shipped and how it was verifie
   ([sizing.md](sizing.md#real-builds)).
 - [x] `default_memory` and `default_vcpus` set to 2048 and 2, as the measurements proposed (admits 7 agents
   here instead of 3; builds 40% faster; 7% slower at 3 builds at once).
-- [ ] Measure a bigger build (a larger Rust workspace, C++ or npm) before trusting 2048 for every build
+- [x] Measure a bigger build (a larger Rust workspace, C++ or npm) before trusting 2048 for every build:
+  CMake (C++) fits in 2048; nushell (Rust, thin LTO) runs out of memory at 2048 and 3072 and needs more than
+  4096 at 2 vCPUs, so 2048 stays the default and large Rust builds need a bigger agent (sizing.md, Bigger builds; #1059)
 - [ ] Measure on an SSD (every figure in sizing.md is from one rotational disk)
 - [ ] Creates are serialized behind the gateway's API lock (a 4-agent storm takes 4 + 4 + 4 + 4 s). Fixed in
   code (ADR-027: the VM boot runs outside the lock); the storm is still to be measured on the host

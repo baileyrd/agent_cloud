@@ -86,7 +86,9 @@ items below in scope (R5). This file records what shipped and how it was verifie
   here instead of 3; builds 40% faster; 7% slower at 3 builds at once).
 - [x] Measure a bigger build (a larger Rust workspace, C++ or npm) before trusting 2048 for every build:
   CMake (C++) fits in 2048; nushell (Rust, thin LTO) runs out of memory at 2048 and 3072, and the 4096 run was
-  stopped by the host guard before it finished, so 2048 stays the default and large Rust builds need a bigger agent (sizing.md, Bigger builds; #1059)
+  stopped by the host guard before it finished, so 2048 stays the default and large Rust builds need a bigger agent (sizing.md, Bigger builds; #1059).
+  Per-agent sizes (ADR-033) are live on BaileyServ with `AC_MEMORY_SIZES=big=6144`, and nushell built in a `big`
+  agent on 2026-12-07 (exit 0, 75 min, guest peak 3.1 GiB)
 - [ ] Measure on an SSD (every figure in sizing.md is from one rotational disk)
 - [ ] Creates are serialized behind the gateway's API lock (a 4-agent storm takes 4 + 4 + 4 + 4 s). Fixed in
   code (ADR-027: the VM boot runs outside the lock); the storm is still to be measured on the host

@@ -252,6 +252,7 @@ the shipped one plus Fedora's gcc/g++ 16.2, cmake 4.3, rust/cargo 1.100, and Ope
 | nushell | 4096 (3898) | 2 | stopped by the bench's host guard at 1147 s (memory PSI full 11.8 > 10) | - | - | - | - | - |
 | nushell, LTO off (2026-12-07) | 2048 (1885) | 2 | **guest OOM** at 1312 s | - | 1751 | 0 | rustc 1374 | 1957 / 1924 |
 | nushell, LTO off, 1 job (2026-12-07) | 2048 (1885) | 2 | **guest OOM** at 1983 s (in `polars-core`) | - | 1738 | 1 | rustc 1557 | 2153 / 1666 |
+| nushell, `big` agent (2026-12-07, ADR-033) | 6144 (5908) | 2 | **ok** (exit 0, no OOM) | 4532 | 3119 | ≥ 2472 (42%) | rustc 2031 | - |
 
 - **2048 holds for C++ and for this repo, not for a large Rust workspace.** CMake's biggest compiler process
   was ~740 MiB and left at least 26% of the guest free. nushell's release build was OOM-killed in the guest
@@ -278,9 +279,16 @@ build fit with room to spare. A large Rust workspace with LTO needs a bigger age
 (4 GiB untested to the end), and more than 2 GiB even at 1. Raising the default does not buy it: 4096 admits 3
 agents here instead of 7 and was not shown to be enough. Two possible ways, neither available as an operator
 option today:
-- *Proposed capability, not built:* a per-agent memory size at create (for example `{"memory_mib": 6144}`,
-  admitted against `/dev/shm` like any other agent, with `memory.max` raised to match). The create API has no
-  per-agent memory override now; every agent gets Kata's `default_memory` and the one `AC_AGENT_MEMORY_MIB`.
+- *Built since (ADR-033, PR #75):* a create may name a size from `AC_MEMORY_SIZES` (`{"memory":"big"}`), admitted
+  against `/dev/shm` at that size, with `memory.max` raised by the same amount. **Acceptance, 2026-12-07,
+  BaileyServ, main b18bec3, `AC_MEMORY_SIZES=big=6144`:** agent `big1` got QEMU `-m 6144M`, guest MemTotal
+  6,050,440 kB and `memory.max` 6656 MiB; a plain agent still got `-m 2048M` and 2560 MiB. nushell a481925's
+  cold release build (thin LTO, 2 cargo jobs) in `big1` finished: exit 0 after 4,532 s, guest used peak 3,119 of
+  5,908 MiB, largest rustc 2,031 MiB, no OOM kill in the guest (kernel counter; the guest withheld `dmesg`) or the
+  sandbox. The host kept at least 15.9 GiB available and memory PSI full peaked at 3.9 (stop limit 10). Caveat:
+  the sandbox still sat at its `memory.max` and swapped up to 444 MiB of guest RAM, at up to 9,690 pages/s, so the
+  run used `SWAP_PAGES_S=65536` like the earlier ones; the default 256 would have stopped it. Evidence on
+  BaileyServ only: `/var/tmp/ac-accept-20261207/`, reported by the run and not re-checked from outside the host.
 - *Measured, does not fit:* inside a 2048 agent, `CARGO_PROFILE_RELEASE_LTO=false` (`--env`), with cargo's
   default jobs and with `CARGO_BUILD_JOBS=1`. Both were OOM-killed in the guest (2026-12-07, BaileyServ, one
   run each from this branch's bench, `SWAP_PAGES_S=65536`). Evidence, kept on BaileyServ only: LTO off in
@@ -347,7 +355,8 @@ the host.
   the build time nor its memory use.
 - Claude Code's own install documentation still asks for 4 GB. A medium C++ build (CMake) fits in 2048; a
   large Rust workspace with LTO (nushell) does not at 3072, and 4096 was inconclusive
-  ([Bigger builds](#bigger-builds-1059)). Give those agents more memory instead of raising the default.
+  ([Bigger builds](#bigger-builds-1059)). Give those agents more memory instead of raising the default: a
+  `big` (6144) agent built nushell (ADR-033, 2026-12-07).
 
 **vCPUs. Proposal: `default_vcpus = 2`.**
 - A build is ~40% faster with 2 vCPUs (release 52 s against 86 s warm), and 2 builds at once still finish
@@ -553,7 +562,7 @@ case, `measured: 20 did not hold a burst`: the lower limit was run here and fail
 | `/dev/shm` = MemTotal − 8 GiB (MemTotal/2 below 16 GiB; error below 8 GiB) | the staircase's N=6 failure with RAM free; ADR-012's 15717 MiB | MemTotal 23909 MiB (± 2 GiB) | the 8 GiB reserve on bigger hosts: this host used ~1.5 GiB idle plus page cache |
 | `default_maxmemory` = 8192 at ≤ 36 address bits | install.md note 3: QEMU's "phys-bits too low (36)" | 36 bits | fewer than 36 bits; above 36 Kata's default is left alone, untested here |
 | `default_vcpus` = 2 at ≥ 4 cores, else 1, never above 2 | Builds at once: 2 vCPUs ~40% faster, 3 builds at 2 vCPUs 7% slower | 4 cores | any other core count; more than 2 vCPUs per guest was never run |
-| `default_memory` idle 2048, build 2048, heavy 4096 | Claude Code ~475 MiB used; this repo's builds 468 MiB used, ≥ 65% free | idle, build; CMake fits 2048 (#1059) | heavy: nushell (Rust, thin LTO) OOMs at 3072, 4096 inconclusive, so heavy is not proven for a large Rust workspace |
+| `default_memory` idle 2048, build 2048, heavy 4096 | Claude Code ~475 MiB used; this repo's builds 468 MiB used, ≥ 65% free | idle, build; CMake fits 2048 (#1059) | heavy: nushell (Rust, thin LTO) OOMs at 3072, 4096 inconclusive, so heavy is not proven for a large Rust workspace; a 6144 per-agent size (ADR-033) built it |
 | `AC_MAX_RUNNING_JOBS` = cores | ADR-013, Jobs at once | 4 cores | other core counts |
 | `AC_JOB_CPU_PSI_MAX` = 40 (the default) on every shape | Job start gate under real builds: at 20 three builds started at CPU PSI 2.8, 16.8 and 16.1; 3 builds peak at 56–59, so 40 is a safety valve against saturation, not a burst limiter; the job cap and `/dev/shm` admission bound the load | 4 cores, 2 vCPUs: `measured: 20 did not hold a burst` | every other shape: `extrapolated` |
 | Forecast: agents = floor((`/dev/shm` − 512) / guest), builds = floor(cores / vCPUs) | Admission capacity; Builds at once | 7 agents and 2 builds here | the builds figure on other core counts |

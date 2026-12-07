@@ -79,13 +79,48 @@ pub fn parse_list(text: &str) -> Result<SizeList, String> {
 /// The annotation key Kata's `enable_annotations` patterns are matched against.
 pub const ANNOTATION_KEY: &str = "default_memory";
 
-/// Refuse sizes the host's Kata `configuration.toml` (`toml`) cannot boot: Kata must allow the
-/// `default_memory` annotation (`enable_annotations`), and no size may pass `default_maxmemory`
-/// when that is set. An empty list needs neither.
-pub fn check_kata(toml: &str, sizes: &SizeList) -> Result<(), String> {
-    if sizes.is_empty() {
-        return Ok(());
+/// What the host's Kata configuration lets a sized guest be (ADR-033): the `default_memory`
+/// annotation must be allowed (`enable_annotations`), and a size may not pass
+/// `default_maxmemory` when that is set. Checked for the named list at startup and for every
+/// recorded size before a resume or fork changes anything, since a restore, a removed name or a
+/// lower maximum can leave a record the host can no longer boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ceiling(Result<Option<u64>, String>);
+
+impl Ceiling {
+    /// Read from Kata's `configuration.toml`. A file that does not parse refuses every size.
+    pub fn from_kata(toml: &str) -> Self {
+        Self(allowed_max(toml))
     }
+
+    /// No size can boot, for `reason` (such as an unreadable Kata configuration).
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self(Err(reason.into()))
+    }
+
+    /// Whether a guest of `mib` can boot here; the error says why not.
+    pub fn check(&self, mib: u64) -> Result<(), String> {
+        match &self.0 {
+            Err(why) => Err(why.clone()),
+            Ok(Some(max)) if mib > *max => Err(format!(
+                "{mib} MiB is above Kata's default_maxmemory = {max}"
+            )),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Refuse a named list holding a size that cannot boot here. An empty list needs nothing.
+    pub fn check_list(&self, sizes: &SizeList) -> Result<(), String> {
+        for (name, mib) in sizes {
+            self.check(*mib)
+                .map_err(|e| format!("AC_MEMORY_SIZES: {name}={mib}: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Kata's `default_maxmemory` (`None`: unset), once the annotation is known to be allowed.
+fn allowed_max(toml: &str) -> Result<Option<u64>, String> {
     let kata = crate::tune::facts::kata(toml)?;
     let patterns = match &kata.enable_annotations {
         Some(raw) => crate::tune::facts::string_list(raw)
@@ -94,17 +129,20 @@ pub fn check_kata(toml: &str, sizes: &SizeList) -> Result<(), String> {
     };
     if !patterns.iter().any(|p| allows(p)) {
         return Err(format!(
-            "AC_MEMORY_SIZES needs Kata to allow the {ANNOTATION_KEY} annotation: add \
+            "a sized guest needs Kata to allow the {ANNOTATION_KEY} annotation: add \
              \"{ANNOTATION_KEY}\" to enable_annotations in [hypervisor.qemu] (now {patterns:?})"
         ));
     }
-    let max = kata.default_maxmemory.filter(|m| *m > 0);
-    match (max, sizes.iter().find(|(_, mib)| Some(**mib) > max)) {
-        (Some(max), Some((name, mib))) => Err(format!(
-            "AC_MEMORY_SIZES: {name}={mib} is above Kata's default_maxmemory = {max}"
-        )),
-        _ => Ok(()),
+    Ok(kata.default_maxmemory.filter(|m| *m > 0))
+}
+
+/// Refuse sizes the host's Kata `configuration.toml` (`toml`) cannot boot ([`Ceiling`]). An
+/// empty list needs nothing, not even a readable file.
+pub fn check_kata(toml: &str, sizes: &SizeList) -> Result<(), String> {
+    if sizes.is_empty() {
+        return Ok(());
     }
+    Ceiling::from_kata(toml).check_list(sizes)
 }
 
 /// Whether one `enable_annotations` pattern lets [`ANNOTATION_KEY`] through. Kata matches each
@@ -200,6 +238,31 @@ mod tests {
         assert!(
             check_kata(&multi, &big).is_err(),
             "a split array is not read"
+        );
+    }
+
+    #[test]
+    fn ceiling_checks_one_size() {
+        let fits = Ceiling::from_kata(&kata(
+            "enable_annotations = [\".*\"]\ndefault_maxmemory = 8192",
+        ));
+        assert_eq!(fits.check(6144), Ok(()));
+        assert_eq!(fits.check(8192), Ok(()));
+        assert!(fits
+            .check(8193)
+            .is_err_and(|e| e.contains("default_maxmemory = 8192")));
+        let no_max = Ceiling::from_kata(&kata("enable_annotations = [\".*\"]"));
+        assert_eq!(no_max.check(65536), Ok(()));
+        let off = Ceiling::from_kata(&kata(""));
+        assert!(off
+            .check(2048)
+            .is_err_and(|e| e.contains("enable_annotations")));
+        let gone = Ceiling::unavailable("kata.toml: not found");
+        assert_eq!(gone.check(2048), Err("kata.toml: not found".to_owned()));
+        assert_eq!(
+            gone.check_list(&SizeList::new()),
+            Ok(()),
+            "nothing to refuse"
         );
     }
 

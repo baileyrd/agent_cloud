@@ -89,6 +89,7 @@ use ac_ctr::host::{Monotonic, ProcPressure};
 use ac_ctr::{CtrConfig, CtrRuntime, Network};
 use ac_domain::health::Thresholds;
 use ac_domain::job::ModelUrl;
+use ac_domain::memory::Ceiling;
 use ac_domain::schedule::Limits;
 use ac_domain::tune::rules::drift;
 use ac_domain::tune::{recommend, Fact, Profile};
@@ -232,18 +233,15 @@ fn agent_limits(capacity: &HostCapacity) -> Result<AgentLimits, String> {
     Ok(limits)
 }
 
-/// `AC_MEMORY_SIZES`, checked against Kata's configuration (`AC_KATA_CONFIG`) so a listed size
-/// can boot (ADR-033).
-fn memory_sizes() -> Result<ac_domain::memory::SizeList, String> {
-    use ac_domain::memory;
-    let sizes = memory::parse_list(&env("AC_MEMORY_SIZES", ""))
+/// `AC_MEMORY_SIZES`, checked against Kata's configuration (`ceiling`) so a listed size can
+/// boot (ADR-033).
+fn memory_sizes(ceiling: &Ceiling) -> Result<ac_domain::memory::SizeList, String> {
+    let sizes = ac_domain::memory::parse_list(&env("AC_MEMORY_SIZES", ""))
         .map_err(|e| format!("AC_MEMORY_SIZES: {e}"))?;
+    ceiling.check_list(&sizes)?;
     if sizes.is_empty() {
         return Ok(sizes);
     }
-    let path = env("AC_KATA_CONFIG", "/etc/kata-containers/configuration.toml");
-    let toml = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-    memory::check_kata(&toml, &sizes).map_err(|e| format!("{path}: {e}"))?;
     let listed: Vec<String> = sizes.iter().map(|(n, m)| format!("{n}={m}")).collect();
     eprintln!("ac-gateway: memory sizes: {}", listed.join(", "));
     Ok(sizes)
@@ -513,11 +511,19 @@ fn run() -> Result<(), String> {
         eprintln!("ac-gateway: {e}; backups will not have the agent list until it is written");
     }
     let images = Arc::new(ImageFile::new(ac_store::images::path(&data)));
+    // Recorded sizes are checked against Kata on every resume and fork, list or not (ADR-033).
+    let ceiling = ac_ctr::kata_ceiling(Path::new(&env(
+        "AC_KATA_CONFIG",
+        "/etc/kata-containers/configuration.toml",
+    )));
     let mut fleet = Fleet::new(runtime, registry)
         .with_admission(Box::new(capacity), margin)
         .with_snapshots(Arc::new(snapshots), checkpoint_max()?)
         .with_images(Arc::clone(&images) as Arc<dyn ac_ports::Images + Send + Sync>)
-        .with_memory_sizes(Arc::new(MemoryFile::new(ac_store::memory::path(&data))));
+        .with_memory_sizes(
+            Arc::new(MemoryFile::new(ac_store::memory::path(&data))),
+            ceiling.clone(),
+        );
     let egress = match networked {
         true => Some(Arc::new(egress_store()?)),
         false => None,
@@ -594,7 +600,7 @@ fn run() -> Result<(), String> {
     let unhealthy = Unhealthy::default();
     let mut api = Api::new(fleet)
         .with_images(allowed_images)
-        .with_memory_sizes(memory_sizes()?)
+        .with_memory_sizes(memory_sizes(&ceiling)?)
         .with_unhealthy(Arc::clone(&unhealthy))
         .with_jobs(jobs.clone());
     if let Some(e) = egress {

@@ -163,9 +163,10 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
         .with_admission(Box::new(capacity), margin)
         .with_snapshots(snapshots, max)
         .with_images(images)
-        .with_memory_sizes(std::sync::Arc::new(MemoryFile::new(
-            ac_store::memory::path(&cli.data),
-        )));
+        .with_memory_sizes(
+            std::sync::Arc::new(MemoryFile::new(ac_store::memory::path(&cli.data))),
+            ac_ctr::kata_ceiling(&kata_config()),
+        );
     let (action, id) = match &cli.job {
         Job::Agent(action, id) => (*action, id),
         Job::Snap(op) => return Ok(snap(&fleet, op)?),

@@ -1060,7 +1060,10 @@ fn map_error(e: &FleetError) -> Reply {
     let status = match e {
         FleetError::NotFound(_) | FleetError::NoCheckpoint(..) | FleetError::SnapshotsOff => 404,
         FleetError::ImagesOff | FleetError::SizesOff => 400,
-        FleetError::AlreadyExists(_) | FleetError::Illegal(_) | FleetError::Refused(_) => 409,
+        FleetError::AlreadyExists(_)
+        | FleetError::Illegal(_)
+        | FleetError::Refused(_)
+        | FleetError::SizeUnsupported(..) => 409,
         FleetError::NoCapacity(s) => return no_capacity(s),
         FleetError::Port(_) => 500,
     };
@@ -1517,6 +1520,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Kata allowing any guest size.
+    fn any_size() -> ac_domain::memory::Ceiling {
+        ac_domain::memory::Ceiling::from_kata(
+            "[hypervisor.qemu]\npath = \"/q\"\nenable_annotations = [\".*\"]\n[agent.kata]\n",
+        )
+    }
+
     #[test]
     fn a_sized_agent_created_over_the_api_keeps_its_size_and_shows_it() {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1525,8 +1535,10 @@ mod tests {
         let file = Arc::new(ac_store::memory::MemoryFile::new(ac_store::memory::path(
             &dir,
         )));
-        let a = Api::new(Fleet::new(Rt { fail: false }, Store::default()).with_memory_sizes(file))
-            .with_memory_sizes(BTreeMap::from([("big".to_owned(), 6144)]));
+        let a = Api::new(
+            Fleet::new(Rt { fail: false }, Store::default()).with_memory_sizes(file, any_size()),
+        )
+        .with_memory_sizes(BTreeMap::from([("big".to_owned(), 6144)]));
         let (status, reply) = send(
             &a,
             "POST",

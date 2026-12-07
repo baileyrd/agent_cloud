@@ -18,6 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use ac_domain::checkpoint::{self, Op};
+use ac_domain::memory::Ceiling;
 use ac_domain::{
     capacity, AgentId, Checkpoint, CheckpointId, Command, ImageRef, Label, ProfileName, Refusal,
     Shortfall, State, TransitionError,
@@ -47,6 +48,9 @@ pub enum FleetError {
     ImagesOff,
     /// A create named a guest size, but the fleet was built without [`Fleet::with_memory_sizes`].
     SizesOff,
+    /// An agent's guest size cannot boot on this host's Kata configuration ([`Ceiling`]);
+    /// nothing was changed.
+    SizeUnsupported(AgentId, u64, String),
     /// The runtime or store failed; state is left as last persisted.
     Port(PortError),
 }
@@ -63,6 +67,9 @@ impl fmt::Display for FleetError {
             Self::SnapshotsOff => f.write_str("checkpoints are off"),
             Self::ImagesOff => f.write_str("per-agent images are off"),
             Self::SizesOff => f.write_str("per-agent memory sizes are off"),
+            Self::SizeUnsupported(id, mib, why) => {
+                write!(f, "agent {id}'s guest of {mib} MiB cannot boot here: {why}")
+            }
             Self::Port(e) => e.fmt(f),
         }
     }
@@ -161,7 +168,7 @@ pub struct Fleet<R, S> {
     egress: Option<Arc<dyn Egress + Send + Sync>>,
     snapshots: Option<Snapshotting>,
     images: Option<Arc<dyn Images + Send + Sync>>,
-    sizes: Option<Arc<dyn MemorySizes + Send + Sync>>,
+    sizes: Option<(Arc<dyn MemorySizes + Send + Sync>, Ceiling)>,
 }
 
 impl<R: Runtime, S: SessionStore> Fleet<R, S> {
@@ -179,10 +186,16 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
     }
 
     /// Record each agent's guest size in `sizes` at create, boot every resume and fork at it, and
-    /// count it at that size in admission (ADR-033). Without it, every guest is the host's default
-    /// and a create naming a size is refused ([`FleetError::SizesOff`]).
-    pub fn with_memory_sizes(mut self, sizes: Arc<dyn MemorySizes + Send + Sync>) -> Self {
-        self.sizes = Some(sizes);
+    /// count it at that size in admission (ADR-033). A size `ceiling` refuses is refused before
+    /// anything changes ([`FleetError::SizeUnsupported`]), whether named at create or recorded.
+    /// Without it, every guest is the host's default and a create naming a size is refused
+    /// ([`FleetError::SizesOff`]).
+    pub fn with_memory_sizes(
+        mut self,
+        sizes: Arc<dyn MemorySizes + Send + Sync>,
+        ceiling: Ceiling,
+    ) -> Self {
+        self.sizes = Some((sizes, ceiling));
         self
     }
 
@@ -279,9 +292,7 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         if shape.image.is_some() && self.images.is_none() {
             return Err(FleetError::ImagesOff);
         }
-        if shape.memory_mib.is_some() && self.sizes.is_none() {
-            return Err(FleetError::SizesOff);
-        }
+        self.bootable(id, shape.memory_mib)?;
         self.admit(id, shape.memory_mib)?;
         self.stage(id, profiles, shape)
     }
@@ -307,7 +318,7 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         if let Some(images) = &self.images {
             images.set_image(id, shape.image.as_ref())?;
         }
-        if let Some(sizes) = &self.sizes {
+        if let Some((sizes, _)) = &self.sizes {
             sizes.set_memory_mib(id, shape.memory_mib)?;
         }
         let boot = self
@@ -351,6 +362,7 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
             .ok_or_else(|| FleetError::NotFound(id.clone()))?;
         from.apply(Command::Resume)?;
         let memory_mib = self.memory_mib(id)?;
+        self.bootable(id, memory_mib)?;
         self.admit(id, memory_mib)?;
         let boot = self
             .issue(id, None)?
@@ -388,7 +400,7 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         if let Some(images) = &self.images {
             images.set_image(id, None)?;
         }
-        if let Some(sizes) = &self.sizes {
+        if let Some((sizes, _)) = &self.sizes {
             sizes.set_memory_mib(id, None)?;
         }
         self.forget(id)
@@ -451,6 +463,7 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
             image: self.image(from)?,
             memory_mib: self.memory_mib(from)?,
         };
+        self.bootable(to, shape.memory_mib)?;
         self.admit(to, shape.memory_mib)?;
         s.port.fork(from, cp, to)?;
         self.boot_new(to, profiles, &shape)
@@ -533,9 +546,23 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
     /// [`Self::with_memory_sizes`].
     pub fn memory_mib(&self, id: &AgentId) -> Result<Option<u64>, FleetError> {
         match &self.sizes {
-            Some(m) => Ok(m.memory_mib(id)?),
+            Some((m, _)) => Ok(m.memory_mib(id)?),
             None => Ok(None),
         }
+    }
+
+    /// Refuse a guest of `memory_mib` for `id` that this host cannot boot (`None`: the default,
+    /// which always can). Called before anything changes.
+    fn bootable(&self, id: &AgentId, memory_mib: Option<u64>) -> Result<(), FleetError> {
+        let Some(mib) = memory_mib else {
+            return Ok(());
+        };
+        let Some((_, ceiling)) = &self.sizes else {
+            return Err(FleetError::SizesOff);
+        };
+        ceiling
+            .check(mib)
+            .map_err(|why| FleetError::SizeUnsupported(id.clone(), mib, why))
     }
 
     /// A new credential for `id`'s boot; without egress, the image's settings.
@@ -590,7 +617,7 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         let shm = a.capacity.shm()?;
         let guest_mib = a.capacity.guest_mib()?;
         let sizes = match &self.sizes {
-            Some(m) => m.all()?,
+            Some((m, _)) => m.all()?,
             None => Default::default(),
         };
         let live: Vec<AgentId> = self
@@ -1504,6 +1531,76 @@ mod tests {
         }
     }
 
+    /// Kata allowing the size annotation up to `max` MiB.
+    fn kata_max(max: u64) -> Ceiling {
+        Ceiling::from_kata(&format!(
+            "[hypervisor.qemu]\npath = \"/usr/bin/qemu\"\nenable_annotations = [\".*\"]\n\
+             default_maxmemory = {max}\n[agent.kata]\n"
+        ))
+    }
+
+    /// A record saved before this start (a restore, or a size name since removed): `r1` paused at
+    /// 6144 MiB on its workspace. The fleet has no list of size names at all.
+    fn saved_6144<'a>(
+        rt: &'a FakeRuntime,
+        snaps: &Arc<FakeSnaps>,
+        egress: &Arc<FakeEgress>,
+        ceiling: Ceiling,
+    ) -> Fleet<&'a FakeRuntime, FakeStore> {
+        let sizes = FakeSizes::default();
+        let _ = sizes.set_memory_mib(&agent("r1"), Some(6144));
+        snap_fleet(rt, snaps, &[("r1", State::Paused)])
+            .with_egress(Arc::clone(egress) as Arc<dyn Egress + Send + Sync>)
+            .with_memory_sizes(Arc::new(sizes), ceiling)
+    }
+
+    #[test]
+    fn a_saved_size_boots_when_kata_still_allows_it() {
+        let rt = FakeRuntime::default();
+        let snaps = FakeSnaps::with(&[("r1", Volume::Subvolume)]);
+        let egress = Arc::new(FakeEgress::default());
+        let fleet = saved_6144(&rt, &snaps, &egress, kata_max(8192));
+        assert!(matches!(fleet.resume(&agent("r1")), Ok(State::Running)));
+        assert!(matches!(
+            fleet.fork(&agent("r1"), None, &agent("r2"), None),
+            Ok(State::Running)
+        ));
+        assert_eq!(booted_sizes(&rt), [Some(6144), Some(6144)]);
+    }
+
+    #[test]
+    fn a_saved_size_kata_cannot_boot_is_refused_before_anything_changes() {
+        let unavailable = Ceiling::from_kata("[hypervisor.qemu]\npath = \"/q\"\n[agent.kata]\n");
+        for ceiling in [kata_max(4096), unavailable] {
+            let rt = FakeRuntime::default();
+            let snaps = FakeSnaps::with(&[("r1", Volume::Subvolume)]);
+            let egress = Arc::new(FakeEgress::default());
+            let fleet = saved_6144(&rt, &snaps, &egress, ceiling.clone());
+            let (r1, r2) = (agent("r1"), agent("r2"));
+            let resumed = fleet.resume(&r1);
+            assert!(
+                matches!(&resumed, Err(FleetError::SizeUnsupported(id, 6144, _)) if *id == r1),
+                "{ceiling:?}: {resumed:?}"
+            );
+            let forked = fleet.fork(&r1, None, &r2, None);
+            assert!(
+                matches!(&forked, Err(FleetError::SizeUnsupported(id, 6144, _)) if *id == r2),
+                "{ceiling:?}: {forked:?}"
+            );
+            assert!(rt.calls.borrow().is_empty(), "no boot");
+            assert!(egress.calls().is_empty(), "no credential");
+            assert!(snaps.calls().is_empty(), "no workspace copied");
+            assert_eq!(fleet.state(&r1).ok().flatten(), Some(State::Paused));
+            assert_eq!(fleet.state(&r2).ok().flatten(), None);
+            assert_eq!(
+                fleet.memory_mib(&r1).ok().flatten(),
+                Some(6144),
+                "record kept"
+            );
+            assert_eq!(fleet.memory_mib(&r2).ok().flatten(), None);
+        }
+    }
+
     fn booted_sizes(rt: &FakeRuntime) -> Vec<Option<u64>> {
         rt.boots.borrow().iter().map(Boot::memory_mib).collect()
     }
@@ -1512,7 +1609,8 @@ mod tests {
     fn a_sized_agent_resumes_and_forks_at_its_size_and_a_purge_forgets_it() {
         let rt = FakeRuntime::default();
         let snaps = FakeSnaps::with(&[("r1", Volume::Subvolume)]);
-        let fleet = snap_fleet(&rt, &snaps, &[]).with_memory_sizes(Arc::new(FakeSizes::default()));
+        let fleet = snap_fleet(&rt, &snaps, &[])
+            .with_memory_sizes(Arc::new(FakeSizes::default()), kata_max(8192));
         let r1 = agent("r1");
         assert!(matches!(
             fleet.create_attached(&r1, None, &big()),
@@ -1541,7 +1639,7 @@ mod tests {
         let rt = FakeRuntime::default();
         let fleet = Fleet::new(&rt, FakeStore::default())
             .with_admission(Box::new(Shm9000), 512)
-            .with_memory_sizes(Arc::new(FakeSizes::default()));
+            .with_memory_sizes(Arc::new(FakeSizes::default()), kata_max(8192));
         let sized = Shape {
             image: None,
             memory_mib: Some(2048),

@@ -1722,7 +1722,9 @@ Raising the default to 4096 would admit 3 agents here instead of 7 and is not sh
 - *Boot:* `ctr run --annotation io.katacontainers.config.hypervisor.default_memory=<MiB>` for a sized agent.
   Kata takes it only when `enable_annotations` in `[hypervisor.qemu]` lists `default_memory`. With
   `AC_MEMORY_SIZES` set the gateway refuses to start unless that holds and every size is at most
-  `default_maxmemory`. (An `ac-ctl doctor` check of the same is not built yet.)
+  `default_maxmemory`. A recorded size is checked the same way before every resume and fork, with or
+  without a list, so a restore, a removed name or a lower maximum is refused (409) before a credential,
+  a workspace copy or a boot. (An `ac-ctl doctor` check of the same is not built yet.)
   *Spike, BaileyServ 2026-12-07 (containerd/ctr 2.4.2, Kata 3.26.0):* `ctr run --annotation
   io.katacontainers.config.hypervisor.default_memory=3072` gave that guest MemTotal 2,960,020 kB, QEMU
   `-m 3072M,slots=10,maxmem=9216M` and a 3072M `/dev/shm` backing file; a guest without it stayed at 2048 (MemTotal

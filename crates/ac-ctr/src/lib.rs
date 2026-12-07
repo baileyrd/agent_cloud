@@ -35,6 +35,16 @@ const KATA: &str = "io.containerd.kata.v2";
 /// Kata's per-sandbox guest size (ADR-033); `enable_annotations` must allow `default_memory`.
 pub const MEMORY_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_memory";
 const WORKSPACE_MOUNT: &str = "/workspace";
+
+/// What Kata's configuration at `path` lets a sized guest be (ADR-033); an unreadable file
+/// refuses every size, so only sized agents are affected.
+pub fn kata_ceiling(path: &std::path::Path) -> ac_domain::memory::Ceiling {
+    use ac_domain::memory::Ceiling;
+    match std::fs::read_to_string(path) {
+        Ok(toml) => Ceiling::from_kata(&toml),
+        Err(e) => Ceiling::unavailable(format!("{}: {e}", path.display())),
+    }
+}
 const CNI_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Exec ids the gateway's own long-lived execs start with, so leftovers can be found. Every own
 /// prefix is listed in [`ac_domain::health::OWN_EXEC_PREFIXES`].

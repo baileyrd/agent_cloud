@@ -2,7 +2,7 @@
 # What a real build needs in an agent: guest memory, vCPUs, and its cost to the host.
 #   sudo scripts/real-build-bench.sh matrix [--sizes "2048 3072 4096"] [--vcpus 1] [--reps 3]
 #   sudo scripts/real-build-bench.sh concurrent --sizes MB [--vcpus 1] [--max-n 3] [--reps 2]
-#   either one also takes [--repo DIR] [--kinds "release test"] [--cmd 'SHELL COMMAND']
+#   either one also takes [--repo DIR] [--kinds "release test"] [--cmd 'SHELL COMMAND'] [--env 'K=V ...']
 # The build is this repo at HEAD: `cargo build --release` and `cargo test --no-run`, both --workspace
 # --offline --locked, from a clean target dir each time. Sources and `cargo vendor` output (made as the
 # sudo user, offline, from their cargo cache) are copied into the workspace; the egress allowlist is
@@ -11,7 +11,8 @@
 # workspace run `cargo fetch --locked` in it first, so vendoring works offline. --kinds: which of the two
 # cargo builds to run (concurrent runs the first). --cmd: not cargo: each run copies the sources (nothing
 # vendored) to a fresh /workspace/run and runs `sh -c CMD` there, e.g. a CMake build; it must need no
-# network, and the image must have its toolchain.
+# network, and the image must have its toolchain. --env: variables for the build, e.g.
+# 'CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_LTO=false' (names A-Z0-9_, values without spaces or quotes).
 # matrix: per size, a fresh rb-1 runs the release build --reps times, then the test build --reps
 # times; the host page cache is dropped before boot and before the first build (the cold run).
 # concurrent: rb-1 and rb-2 run the release build at once, --reps times; then rb-1..rb-3 if N=2 left
@@ -29,7 +30,7 @@
 # per-run table: /var/tmp/ac-rb-<date>/ (runs.csv, host.csv, pss.csv; guest samples in build-*.mem.csv).
 # Exit: 0 done, 3 a threshold ended the run, 2 setup error, 1 cleanup left something behind.
 set -u
-STAGE=${1:-} SIZES= VCPUS=1 REPS= MAX_N=3 ARGS="$*" BUILD_REPO= KINDS="release test" BUILD_CMD=
+STAGE=${1:-} SIZES= VCPUS=1 REPS= MAX_N=3 ARGS="$*" BUILD_REPO= KINDS="release test" BUILD_CMD= BUILD_ENV=
 shift
 while [ $# -gt 0 ]; do
     case $1 in
@@ -40,6 +41,7 @@ while [ $# -gt 0 ]; do
         --repo) BUILD_REPO=$2; shift ;;
         --kinds) KINDS=$2; shift ;;
         --cmd) BUILD_CMD=$2; shift ;;
+        --env) BUILD_ENV=$2; shift ;;
         *) STAGE= ; break ;;
     esac
     shift
@@ -51,6 +53,9 @@ case $STAGE in
 esac
 [ -n "$STAGE" ] || { sed -n '3,4p' "$0" | sed 's/^# *//' >&2; exit 2; }
 case $SIZES$VCPUS$REPS$MAX_N in *[!0-9\ ]*) echo "numbers only" >&2; exit 2 ;; esac
+for kv in $BUILD_ENV; do
+    [[ $kv =~ ^[A-Z_][A-Z0-9_]*=[A-Za-z0-9._/:,+-]*$ ]] || { echo "--env: K=V words, got '$kv'" >&2; exit 2; }
+done
 if [ -n "$BUILD_CMD" ]; then
     KINDS=cmd BUNDLE_VENDOR=0
 else
@@ -109,7 +114,7 @@ sha256sum "$ALLOW" > "$OUT/allow.sha256" || exit 2
     ctr -n "$NS" images ls | awk 'NR == 1 || /agent-shell/' | awk '{ print $1, $2, $4, $5 }'
     echo "egress allowlist: $(cut -c1-16 "$OUT/allow.sha256")..."
     echo "repo $BUILD_REPO HEAD $(runuser -u "$SUDO_USER" -- git -C "$BUILD_REPO" rev-parse HEAD)"
-    echo "builds: $KINDS${BUILD_CMD:+: $BUILD_CMD}"
+    echo "builds: $KINDS${BUILD_CMD:+: $BUILD_CMD}${BUILD_ENV:+ (env: $BUILD_ENV)}"
 } | tee "$OUT/baseline.txt"
 
 echo "idle 0" > "$OUT/phase"
@@ -164,6 +169,7 @@ restore() {
 # --- the build -----------------------------------------------------------------------------------
 BUILD=$OUT/build.py
 [ -z "$BUILD_CMD" ] || printf '%s\n' "$BUILD_CMD" > "$OUT/cmd"
+printf '%s\n' $BUILD_ENV > "$OUT/env"  # one K=V per line, may be empty
 cat > "$BUILD" <<'PY'
 import os, resource, shutil, subprocess, sys, threading, time
 
@@ -235,6 +241,8 @@ th = threading.Thread(target=sample)
 th.start()
 t = time.monotonic()
 env = dict(os.environ, CARGO_HOME="/workspace/.cargo-home", CARGO_TERM_COLOR="never")
+with open("/workspace/.bench/env") as f:  # --env, validated on the host
+    env.update(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
 with open(LOG + ".log", "w") as log:
     rc = subprocess.call(CMD, cwd=WORK, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
 wall = time.monotonic() - t
@@ -259,7 +267,8 @@ stage_ws() {
     u=$(stat -c %u "$ws") g=$(stat -c %g "$ws")
     install -d -o "$u" -g "$g" -m 700 "$ws/src" "$ws/.bench" &&
         cp -R --preserve=mode,timestamps "$SRC/." "$ws/src/" && chown -R "$u:$g" "$ws/src" &&
-        install -o "$u" -g "$g" -m 600 "$BUILD" "$ws/.bench/build.py" || return 1
+        install -o "$u" -g "$g" -m 600 "$BUILD" "$ws/.bench/build.py" &&
+        install -o "$u" -g "$g" -m 600 "$OUT/env" "$ws/.bench/env" || return 1
     [ -z "$BUILD_CMD" ] || install -o "$u" -g "$g" -m 600 "$OUT/cmd" "$ws/.bench/cmd"
 }
 create() {  # create <id>: through the API; BOOT = create call to first exec

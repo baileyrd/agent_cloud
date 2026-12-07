@@ -255,7 +255,8 @@ the shipped one plus Fedora's gcc/g++ 16.2, cmake 4.3, rust/cargo 1.100, and Ope
   was ~740 MiB and left at least 26% of the guest free. nushell's release build was OOM-killed in the guest
   (exit 101, one `oom_kill`) at 2048 with 1 or 2 vCPUs and at 3072 with 2. A single rustc reached 1.3 to
   1.8 GiB, late in the build where thin LTO and the big crates are. At 4096 it got further (1,147 s against
-  ~1,100 s) before the run was stopped, still near its limit.
+  ~1,100 s) before the run was stopped. That run is **inconclusive**: the host guard stopped it on the sandbox's
+  swapping (next point), not a guest OOM, so whether nushell fits in 4096 is not known.
 - **The sandbox's `memory.max` binds before the guest does.** In every nushell run the sandbox cgroup sat at
   its limit (2560, 3584 and 4608 MiB: the run raises `AC_AGENT_MEMORY_MIB` to the guest plus 512). The guest's
   RAM was 2.0, 2.9 and 3.9 GiB of `/dev/shm`, and virtiofsd's page cache took the rest. The kernel then swapped
@@ -271,8 +272,9 @@ the shipped one plus Fedora's gcc/g++ 16.2, cmake 4.3, rust/cargo 1.100, and Ope
   memory limit. Not investigated further.
 
 **Verdict.** Keep `default_memory = 2048` as the default: Claude Code, this repo's builds and a medium C++
-build fit with room to spare. A large Rust workspace with LTO needs a bigger agent: more than 4 GiB at 2 vCPUs,
-and more than 2 GiB even at 1. Two ways to give it one:
+build fit with room to spare. A large Rust workspace with LTO needs a bigger agent: more than 3 GiB at 2 vCPUs
+(4 GiB untested to the end), and more than 2 GiB even at 1. Raising the default does not buy it: 4096 admits 3
+agents here instead of 7 and was not shown to be enough. Two ways to give it one:
 - a per-agent memory class (for example `{"memory_mib": 6144}` at create, admitted against `/dev/shm` like
   any other agent, with `memory.max` raised to match);
 - or, inside a 2048 agent, `CARGO_BUILD_JOBS=1` and `CARGO_PROFILE_RELEASE_LTO=false`, which trade build time
@@ -334,8 +336,8 @@ the host.
 - **Proposal: `default_memory = 2048`.** That admits 7 agents here instead of 3. 3072 and 4096 changed neither
   the build time nor its memory use.
 - Claude Code's own install documentation still asks for 4 GB. A medium C++ build (CMake) fits in 2048; a
-  large Rust workspace with LTO (nushell) does not, even at 4096 ([Bigger builds](#bigger-builds-1059)). Give
-  those agents more memory instead of raising the default.
+  large Rust workspace with LTO (nushell) does not at 3072, and 4096 was inconclusive
+  ([Bigger builds](#bigger-builds-1059)). Give those agents more memory instead of raising the default.
 
 **vCPUs. Proposal: `default_vcpus = 2`.**
 - A build is ~40% faster with 2 vCPUs (release 52 s against 86 s warm), and 2 builds at once still finish
@@ -541,7 +543,7 @@ case, `measured: 20 did not hold a burst`: the lower limit was run here and fail
 | `/dev/shm` = MemTotal − 8 GiB (MemTotal/2 below 16 GiB; error below 8 GiB) | the staircase's N=6 failure with RAM free; ADR-012's 15717 MiB | MemTotal 23909 MiB (± 2 GiB) | the 8 GiB reserve on bigger hosts: this host used ~1.5 GiB idle plus page cache |
 | `default_maxmemory` = 8192 at ≤ 36 address bits | install.md note 3: QEMU's "phys-bits too low (36)" | 36 bits | fewer than 36 bits; above 36 Kata's default is left alone, untested here |
 | `default_vcpus` = 2 at ≥ 4 cores, else 1, never above 2 | Builds at once: 2 vCPUs ~40% faster, 3 builds at 2 vCPUs 7% slower | 4 cores | any other core count; more than 2 vCPUs per guest was never run |
-| `default_memory` idle 2048, build 2048, heavy 4096 | Claude Code ~475 MiB used; this repo's builds 468 MiB used, ≥ 65% free | idle, build | heavy: bigger builds were not measured |
+| `default_memory` idle 2048, build 2048, heavy 4096 | Claude Code ~475 MiB used; this repo's builds 468 MiB used, ≥ 65% free | idle, build; CMake fits 2048 (#1059) | heavy: nushell (Rust, thin LTO) OOMs at 3072, 4096 inconclusive, so heavy is not proven for a large Rust workspace |
 | `AC_MAX_RUNNING_JOBS` = cores | ADR-013, Jobs at once | 4 cores | other core counts |
 | `AC_JOB_CPU_PSI_MAX` = 40 (the default) on every shape | Job start gate under real builds: at 20 three builds started at CPU PSI 2.8, 16.8 and 16.1; 3 builds peak at 56–59, so 40 is a safety valve against saturation, not a burst limiter; the job cap and `/dev/shm` admission bound the load | 4 cores, 2 vCPUs: `measured: 20 did not hold a burst` | every other shape: `extrapolated` |
 | Forecast: agents = floor((`/dev/shm` − 512) / guest), builds = floor(cores / vCPUs) | Admission capacity; Builds at once | 7 agents and 2 builds here | the builds figure on other core counts |

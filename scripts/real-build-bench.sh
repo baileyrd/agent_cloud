@@ -64,7 +64,8 @@ DROPIN=/run/systemd/system/ac-gateway.service.d/zz-real-build-bench.conf
 IMGENV=/run/ac-real-build-bench.env
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 BUILD_REPO=${BUILD_REPO:-$REPO}
-[ -d "$BUILD_REPO/.git" ] || { echo "--repo $BUILD_REPO: not a git checkout" >&2; exit 2; }
+[ -e "$BUILD_REPO/.git" ] ||  # -e: a worktree's .git is a file
+    { echo "--repo $BUILD_REPO: not a git checkout" >&2; exit 2; }
 EXEC_TAG=rb
 LOUD_PHASES="build create bundle"  # create: boots read the image cold (caches dropped); bundle: a big --repo
 . "$(dirname "$0")/bench-guard.sh" || exit 2

@@ -274,11 +274,13 @@ the shipped one plus Fedora's gcc/g++ 16.2, cmake 4.3, rust/cargo 1.100, and Ope
 **Verdict.** Keep `default_memory = 2048` as the default: Claude Code, this repo's builds and a medium C++
 build fit with room to spare. A large Rust workspace with LTO needs a bigger agent: more than 3 GiB at 2 vCPUs
 (4 GiB untested to the end), and more than 2 GiB even at 1. Raising the default does not buy it: 4096 admits 3
-agents here instead of 7 and was not shown to be enough. Two ways to give it one:
-- a per-agent memory class (for example `{"memory_mib": 6144}` at create, admitted against `/dev/shm` like
-  any other agent, with `memory.max` raised to match);
-- or, inside a 2048 agent, `CARGO_BUILD_JOBS=1` and `CARGO_PROFILE_RELEASE_LTO=false`, which trade build time
-  for peak memory. That was not measured here.
+agents here instead of 7 and was not shown to be enough. Two possible ways, neither available as an operator
+option today:
+- *Proposed capability, not built:* a per-agent memory size at create (for example `{"memory_mib": 6144}`,
+  admitted against `/dev/shm` like any other agent, with `memory.max` raised to match). The create API has no
+  per-agent memory override now; every agent gets Kata's `default_memory` and the one `AC_AGENT_MEMORY_MIB`.
+- *Unmeasured:* inside a 2048 agent, `CARGO_BUILD_JOBS=1` and `CARGO_PROFILE_RELEASE_LTO=false`, which trade
+  build time for peak memory. Not measured as of this change; the bench's `--env` option exists to measure it.
 
 ## Concurrency staircase (run 11:31, 1 run per step)
 

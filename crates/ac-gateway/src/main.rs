@@ -6,7 +6,10 @@
 //! `AC_BIND` (default 127.0.0.1:8780), `AC_IMAGE` (required: what an agent boots from when its
 //! create named no image), `AC_IMAGES` (comma-separated `<name>=<image>` a create may name, such
 //! as `desktop=docker.io/library/agent-desktop:latest`; card #1627, recorded per agent in
-//! `$AC_DATA/state/images` and reused on resume and fork),
+//! `$AC_DATA/state/images` and reused on resume and fork), `AC_MEMORY_SIZES` (comma-separated
+//! `<name>=<MiB>` guest sizes a create may name, such as `big=6144`; ADR-033, recorded per agent
+//! in `$AC_DATA/state/memory`; set, it needs Kata's `enable_annotations` to allow
+//! `default_memory` and every size within `default_maxmemory`),
 //! `AC_DATA` (default /var/lib/agent-cloud), `AC_CTR`, `AC_NAMESPACE`,
 //! `AC_UID` (workspace owner, default 1000), `AC_NETWORK=1` (attach agents to CNI),
 //! `AC_ALLOW_PUBLIC_BIND=1` to override the private-address check, `AC_TAILSCALE_SERVE=1` (behind
@@ -102,6 +105,7 @@ use ac_gateway::watchdog::Watchdog;
 use ac_gateway::web::App;
 use ac_gateway::{bind, Api, Unhealthy};
 use ac_store::images::ImageFile;
+use ac_store::memory::MemoryFile;
 use ac_store::mirror::Mirrored;
 use ac_store::EngineStore;
 use platform::events::{SignalEvent, SignalSource};
@@ -226,6 +230,23 @@ fn agent_limits(capacity: &HostCapacity) -> Result<AgentLimits, String> {
     limits.check(guest)?;
     eprintln!("ac-gateway: per-agent limits: {limits}");
     Ok(limits)
+}
+
+/// `AC_MEMORY_SIZES`, checked against Kata's configuration (`AC_KATA_CONFIG`) so a listed size
+/// can boot (ADR-033).
+fn memory_sizes() -> Result<ac_domain::memory::SizeList, String> {
+    use ac_domain::memory;
+    let sizes = memory::parse_list(&env("AC_MEMORY_SIZES", ""))
+        .map_err(|e| format!("AC_MEMORY_SIZES: {e}"))?;
+    if sizes.is_empty() {
+        return Ok(sizes);
+    }
+    let path = env("AC_KATA_CONFIG", "/etc/kata-containers/configuration.toml");
+    let toml = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    memory::check_kata(&toml, &sizes).map_err(|e| format!("{path}: {e}"))?;
+    let listed: Vec<String> = sizes.iter().map(|(n, m)| format!("{n}={m}")).collect();
+    eprintln!("ac-gateway: memory sizes: {}", listed.join(", "));
+    Ok(sizes)
 }
 
 /// The uid this process runs as (the owner of `/proc/self`), which must own the tokens file.
@@ -454,6 +475,7 @@ fn run() -> Result<(), String> {
         command_timeout: Some(std::time::Duration::from_secs(120)),
         trace: std::env::var_os("AC_TRACE").is_some(),
         limits: agent_limits(&capacity)?,
+        default_guest_mib: Some(capacity.guest().map_err(|e| e.to_string())?.0),
         cgroup_root: "/sys/fs/cgroup".into(),
     };
     let interval: u64 = env("AC_PROBE_INTERVAL", "30")
@@ -494,7 +516,8 @@ fn run() -> Result<(), String> {
     let mut fleet = Fleet::new(runtime, registry)
         .with_admission(Box::new(capacity), margin)
         .with_snapshots(Arc::new(snapshots), checkpoint_max()?)
-        .with_images(Arc::clone(&images) as Arc<dyn ac_ports::Images + Send + Sync>);
+        .with_images(Arc::clone(&images) as Arc<dyn ac_ports::Images + Send + Sync>)
+        .with_memory_sizes(Arc::new(MemoryFile::new(ac_store::memory::path(&data))));
     let egress = match networked {
         true => Some(Arc::new(egress_store()?)),
         false => None,
@@ -571,6 +594,7 @@ fn run() -> Result<(), String> {
     let unhealthy = Unhealthy::default();
     let mut api = Api::new(fleet)
         .with_images(allowed_images)
+        .with_memory_sizes(memory_sizes()?)
         .with_unhealthy(Arc::clone(&unhealthy))
         .with_jobs(jobs.clone());
     if let Some(e) = egress {

@@ -22,7 +22,9 @@ use ac_domain::{
     capacity, AgentId, Checkpoint, CheckpointId, Command, ImageRef, Label, ProfileName, Refusal,
     Shortfall, State, TransitionError,
 };
-use ac_ports::{Boot, Capacity, Egress, Images, PortError, Runtime, SessionStore, Snapshots};
+use ac_ports::{
+    Boot, Capacity, Egress, Images, MemorySizes, PortError, Runtime, SessionStore, Snapshots,
+};
 
 /// Why a fleet operation failed.
 #[derive(Debug)]
@@ -43,6 +45,8 @@ pub enum FleetError {
     SnapshotsOff,
     /// A create named an image, but the fleet was built without [`Fleet::with_images`].
     ImagesOff,
+    /// A create named a guest size, but the fleet was built without [`Fleet::with_memory_sizes`].
+    SizesOff,
     /// The runtime or store failed; state is left as last persisted.
     Port(PortError),
 }
@@ -58,6 +62,7 @@ impl fmt::Display for FleetError {
             Self::NoCheckpoint(id, cp) => write!(f, "agent {id} has no checkpoint {cp}"),
             Self::SnapshotsOff => f.write_str("checkpoints are off"),
             Self::ImagesOff => f.write_str("per-agent images are off"),
+            Self::SizesOff => f.write_str("per-agent memory sizes are off"),
             Self::Port(e) => e.fmt(f),
         }
     }
@@ -102,11 +107,11 @@ pub struct Report {
     pub shm_total_mib: u64,
     /// `/dev/shm` free.
     pub shm_free_mib: u64,
-    /// Configured memory of one guest.
+    /// Configured memory of one default-sized guest.
     pub guest_mib: u64,
     /// Agents running or being created.
     pub running_agents: u64,
-    /// Their guests at configured size.
+    /// Their guests, each at its recorded size or the default (ADR-033).
     pub committed_mib: u64,
     /// How many more guests would be admitted now.
     pub max_more_agents: u64,
@@ -138,6 +143,16 @@ impl<R: Runtime> Reserved<R> {
     }
 }
 
+/// What a new agent boots as: its image and guest size (`None`: the defaults). Recorded at
+/// create and reused by every resume and fork.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// The image (card #1627); `None`: the runtime's default.
+    pub image: Option<ImageRef>,
+    /// The guest size in MiB (ADR-033); `None`: the host's default.
+    pub memory_mib: Option<u64>,
+}
+
 /// The set of agents, driven through a runtime and a store.
 pub struct Fleet<R, S> {
     runtime: Arc<R>,
@@ -146,6 +161,7 @@ pub struct Fleet<R, S> {
     egress: Option<Arc<dyn Egress + Send + Sync>>,
     snapshots: Option<Snapshotting>,
     images: Option<Arc<dyn Images + Send + Sync>>,
+    sizes: Option<Arc<dyn MemorySizes + Send + Sync>>,
 }
 
 impl<R: Runtime, S: SessionStore> Fleet<R, S> {
@@ -158,7 +174,16 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
             egress: None,
             snapshots: None,
             images: None,
+            sizes: None,
         }
+    }
+
+    /// Record each agent's guest size in `sizes` at create, boot every resume and fork at it, and
+    /// count it at that size in admission (ADR-033). Without it, every guest is the host's default
+    /// and a create naming a size is refused ([`FleetError::SizesOff`]).
+    pub fn with_memory_sizes(mut self, sizes: Arc<dyn MemorySizes + Send + Sync>) -> Self {
+        self.sizes = Some(sizes);
+        self
     }
 
     /// Record each agent's image in `images` at create, and boot every resume and fork from it.
@@ -185,7 +210,7 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
     }
 
     /// Refuse a create or resume whose guest would not fit `/dev/shm` with `margin_mib` to spare.
-    /// Every guest running or being created counts at its configured size, since touched guest
+    /// Every guest running or being created counts at its recorded or default size, since touched guest
     /// pages are never given back. The caller serializes lifecycle calls (the gateway holds one
     /// lock across them), so the check and the start cannot interleave with another's; a create
     /// split by [`Self::reserve`] holds its slot as `Creating` while it boots unlocked.
@@ -221,19 +246,18 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
     /// (retry with `create`, or clear it with `destroy`)
     /// (visible and destroyable) rather than silently forgotten.
     pub fn create(&self, id: &AgentId) -> Result<State, FleetError> {
-        self.create_attached(id, None, None)
+        self.create_attached(id, None, &Shape::default())
     }
 
     /// [`Self::create`], attaching `profiles` (when given) in the same write as the credential,
-    /// before the VM starts, and booting from `image` (`None`: the runtime's default), which
-    /// every later resume reuses.
+    /// before the VM starts, and booting as `shape`, which every later resume reuses.
     pub fn create_attached(
         &self,
         id: &AgentId,
         profiles: Option<&[ProfileName]>,
-        image: Option<&ImageRef>,
+        shape: &Shape,
     ) -> Result<State, FleetError> {
-        let reserved = self.reserve(id, profiles, image)?;
+        let reserved = self.reserve(id, profiles, shape)?;
         let booted = reserved.boot();
         self.commit(&reserved, booted)
     }
@@ -241,22 +265,25 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
     /// The fast first step of [`Self::create_attached`]: refuse a running or paused id, admit the
     /// guest, issue its credential and record it `Creating`. A destroyed id can be reused, and one
     /// stuck in `Creating` (a previous create failed) is retried; the caller keeps a second
-    /// create of an id whose reservation is still booting out. `image` is recorded (`None`
-    /// removes an earlier record, so the agent boots on the default).
+    /// create of an id whose reservation is still booting out. `shape` is recorded (a `None`
+    /// part removes an earlier record, so the agent boots on that default).
     pub fn reserve(
         &self,
         id: &AgentId,
         profiles: Option<&[ProfileName]>,
-        image: Option<&ImageRef>,
+        shape: &Shape,
     ) -> Result<Reserved<R>, FleetError> {
         if matches!(self.store.state(id)?, Some(State::Running | State::Paused)) {
             return Err(FleetError::AlreadyExists(id.clone()));
         }
-        if image.is_some() && self.images.is_none() {
+        if shape.image.is_some() && self.images.is_none() {
             return Err(FleetError::ImagesOff);
         }
-        self.admit(id)?;
-        self.stage(id, profiles, image)
+        if shape.memory_mib.is_some() && self.sizes.is_none() {
+            return Err(FleetError::SizesOff);
+        }
+        self.admit(id, shape.memory_mib)?;
+        self.stage(id, profiles, shape)
     }
 
     /// The last step: a booted reservation becomes `Running`; a failed boot revokes its
@@ -270,17 +297,23 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         self.persist(&reserved.id, State::Creating, Command::Ready)
     }
 
-    /// Record `id`'s image, issue its credential and record it `Creating`.
+    /// Record `id`'s shape, issue its credential and record it `Creating`.
     fn stage(
         &self,
         id: &AgentId,
         profiles: Option<&[ProfileName]>,
-        image: Option<&ImageRef>,
+        shape: &Shape,
     ) -> Result<Reserved<R>, FleetError> {
         if let Some(images) = &self.images {
-            images.set_image(id, image)?;
+            images.set_image(id, shape.image.as_ref())?;
         }
-        let boot = self.issue(id, profiles)?.with_image(image.cloned());
+        if let Some(sizes) = &self.sizes {
+            sizes.set_memory_mib(id, shape.memory_mib)?;
+        }
+        let boot = self
+            .issue(id, profiles)?
+            .with_image(shape.image.clone())
+            .with_memory(shape.memory_mib);
         self.store.set_state(id, State::Creating)?;
         Ok(Reserved {
             id: id.clone(),
@@ -295,9 +328,9 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         &self,
         id: &AgentId,
         profiles: Option<&[ProfileName]>,
-        image: Option<&ImageRef>,
+        shape: &Shape,
     ) -> Result<State, FleetError> {
-        let reserved = self.stage(id, profiles, image)?;
+        let reserved = self.stage(id, profiles, shape)?;
         let booted = reserved.boot();
         self.commit(&reserved, booted)
     }
@@ -310,15 +343,19 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         })
     }
 
-    /// Start a paused agent, on the image recorded at its create.
+    /// Start a paused agent, on the image and at the guest size recorded at its create.
     pub fn resume(&self, id: &AgentId) -> Result<State, FleetError> {
         let from = self
             .store
             .state(id)?
             .ok_or_else(|| FleetError::NotFound(id.clone()))?;
         from.apply(Command::Resume)?;
-        self.admit(id)?;
-        let boot = self.issue(id, None)?.with_image(self.image(id)?);
+        let memory_mib = self.memory_mib(id)?;
+        self.admit(id, memory_mib)?;
+        let boot = self
+            .issue(id, None)?
+            .with_image(self.image(id)?)
+            .with_memory(memory_mib);
         self.step(id, Command::Resume, |r| {
             self.started(id, r.resume(id, &boot))
         })
@@ -343,13 +380,16 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         Ok(state)
     }
 
-    /// `id`'s workspace is gone: delete its checkpoints and forget its image and egress line.
+    /// `id`'s workspace is gone: delete its checkpoints and forget its shape and egress line.
     fn purged(&self, id: &AgentId) -> Result<(), PortError> {
         if let Some(s) = &self.snapshots {
             s.port.purge(id)?;
         }
         if let Some(images) = &self.images {
             images.set_image(id, None)?;
+        }
+        if let Some(sizes) = &self.sizes {
+            sizes.set_memory_mib(id, None)?;
         }
         self.forget(id)
     }
@@ -392,8 +432,8 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
     }
 
     /// Create agent `to` on a writable snapshot of `from`'s workspace, or of its checkpoint `cp`,
-    /// attaching `profiles` like a create. Besides files, only `from`'s image comes along (so a
-    /// fork of a desktop agent is one): not its egress profiles, not its jobs. A failed boot leaves `to` `Creating` on its forked workspace.
+    /// attaching `profiles` like a create. Besides files, only `from`'s image and guest size come
+    /// along (so a fork of a desktop agent is one): not its egress profiles, not its jobs. A failed boot leaves `to` `Creating` on its forked workspace.
     pub fn fork(
         &self,
         from: &AgentId,
@@ -407,10 +447,13 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
             self.has_checkpoint(s, from, cp)?;
         }
         checkpoint::check_fork_target(to, self.store.state(to)?, s.port.volume(to)?)?;
-        self.admit(to)?;
-        let image = self.image(from)?;
+        let shape = Shape {
+            image: self.image(from)?,
+            memory_mib: self.memory_mib(from)?,
+        };
+        self.admit(to, shape.memory_mib)?;
         s.port.fork(from, cp, to)?;
-        self.boot_new(to, profiles, image.as_ref())
+        self.boot_new(to, profiles, &shape)
     }
 
     /// Turn `id`'s plain-directory workspace into a subvolume. Its VM must be stopped.
@@ -486,6 +529,15 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         }
     }
 
+    /// `id`'s recorded guest size in MiB; `None` without a record or without
+    /// [`Self::with_memory_sizes`].
+    pub fn memory_mib(&self, id: &AgentId) -> Result<Option<u64>, FleetError> {
+        match &self.sizes {
+            Some(m) => Ok(m.memory_mib(id)?),
+            None => Ok(None),
+        }
+    }
+
     /// A new credential for `id`'s boot; without egress, the image's settings.
     fn issue(&self, id: &AgentId, profiles: Option<&[ProfileName]>) -> Result<Boot, FleetError> {
         match &self.egress {
@@ -516,15 +568,16 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
         })
     }
 
-    /// Admit `id`'s guest on top of every other running or creating one.
-    fn admit(&self, id: &AgentId) -> Result<(), FleetError> {
+    /// Admit `id`'s guest of `memory_mib` (`None`: the default size) on top of every other running
+    /// or creating one.
+    fn admit(&self, id: &AgentId, memory_mib: Option<u64>) -> Result<(), FleetError> {
         let Some(a) = &self.admission else {
             return Ok(());
         };
         let r = self.report(a, Some(id))?;
         capacity::admit(
             r.committed_mib,
-            r.guest_mib,
+            memory_mib.unwrap_or(r.guest_mib),
             r.shm_total_mib,
             r.shm_free_mib,
             a.margin_mib,
@@ -536,13 +589,21 @@ impl<R: Runtime, S: SessionStore> Fleet<R, S> {
     fn report(&self, a: &Admission, without: Option<&AgentId>) -> Result<Report, FleetError> {
         let shm = a.capacity.shm()?;
         let guest_mib = a.capacity.guest_mib()?;
-        let running = self
+        let sizes = match &self.sizes {
+            Some(m) => m.all()?,
+            None => Default::default(),
+        };
+        let live: Vec<AgentId> = self
             .store
             .list()?
             .into_iter()
             .filter(|(id, s)| matches!(s, State::Running | State::Creating) && Some(id) != without)
-            .count() as u64;
-        let committed_mib = running.saturating_mul(guest_mib);
+            .map(|(id, _)| id)
+            .collect();
+        let running = live.len() as u64;
+        let committed_mib = live.iter().fold(0u64, |sum, id| {
+            sum.saturating_add(sizes.get(id.as_str()).copied().unwrap_or(guest_mib))
+        });
         Ok(Report {
             shm_total_mib: shm.total_mib,
             shm_free_mib: shm.free_mib,
@@ -865,7 +926,7 @@ mod tests {
         let (fleet, egress) = with_egress(&rt, None);
         let rust = [ProfileName::parse("rust").unwrap_or_else(|e| panic!("{e}"))];
         assert!(matches!(
-            fleet.create_attached(&id(), Some(&rust), None),
+            fleet.create_attached(&id(), Some(&rust), &Shape::default()),
             Ok(State::Running)
         ));
         assert!(matches!(fleet.pause(&id()), Ok(State::Paused)));
@@ -1336,6 +1397,13 @@ mod tests {
         ImageRef::parse("agent-desktop:latest").unwrap_or_else(|e| panic!("{e}"))
     }
 
+    fn desk_shape() -> Shape {
+        Shape {
+            image: Some(desktop()),
+            memory_mib: None,
+        }
+    }
+
     fn booted_images(rt: &FakeRuntime) -> Vec<Option<ImageRef>> {
         rt.boots
             .borrow()
@@ -1352,7 +1420,7 @@ mod tests {
         let fleet = snap_fleet(&rt, &snaps, &[]).with_images(images);
         let d1 = agent("d1");
         assert!(matches!(
-            fleet.create_attached(&d1, None, Some(&desktop())),
+            fleet.create_attached(&d1, None, &desk_shape()),
             Ok(State::Running)
         ));
         assert!(matches!(fleet.pause(&d1), Ok(State::Paused)));
@@ -1378,7 +1446,7 @@ mod tests {
         let snaps = FakeSnaps::with(&[]);
         let fleet = snap_fleet(&rt, &snaps, &[]).with_images(Arc::new(FakeImages::default()));
         let d1 = agent("d1");
-        let _ = fleet.create_attached(&d1, None, Some(&desktop()));
+        let _ = fleet.create_attached(&d1, None, &desk_shape());
         assert!(matches!(fleet.destroy(&d1, false), Ok(State::Destroyed)));
         assert_eq!(
             fleet.image(&d1).ok().flatten(),
@@ -1392,7 +1460,7 @@ mod tests {
             "a create without one is the default"
         );
         let _ = fleet.destroy(&d1, false);
-        let _ = fleet.create_attached(&d1, None, Some(&desktop()));
+        let _ = fleet.create_attached(&d1, None, &desk_shape());
         assert!(matches!(fleet.destroy(&d1, true), Ok(State::Destroyed)));
         assert_eq!(fleet.image(&d1).ok().flatten(), None);
     }
@@ -1401,8 +1469,123 @@ mod tests {
     fn naming_an_image_without_a_record_is_refused_before_anything_happens() {
         let rt = FakeRuntime::default();
         let fleet = Fleet::new(&rt, FakeStore::default());
-        let r = fleet.create_attached(&id(), None, Some(&desktop()));
+        let r = fleet.create_attached(&id(), None, &desk_shape());
         assert!(matches!(r, Err(FleetError::ImagesOff)));
+        assert_eq!(fleet.state(&id()).ok().flatten(), None);
+        assert!(rt.calls.borrow().is_empty());
+    }
+
+    /// An in-memory memory-size record.
+    #[derive(Default)]
+    struct FakeSizes(std::sync::Mutex<ac_domain::memory::Sizes>);
+
+    impl MemorySizes for FakeSizes {
+        fn memory_mib(&self, id: &AgentId) -> Result<Option<u64>, PortError> {
+            let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(m.get(id.as_str()).copied())
+        }
+        fn all(&self) -> Result<ac_domain::memory::Sizes, PortError> {
+            Ok(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
+        fn set_memory_mib(&self, id: &AgentId, mib: Option<u64>) -> Result<(), PortError> {
+            let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match mib {
+                Some(v) => m.insert(id.to_string(), v),
+                None => m.remove(id.as_str()),
+            };
+            Ok(())
+        }
+    }
+
+    fn big() -> Shape {
+        Shape {
+            image: None,
+            memory_mib: Some(6144),
+        }
+    }
+
+    fn booted_sizes(rt: &FakeRuntime) -> Vec<Option<u64>> {
+        rt.boots.borrow().iter().map(Boot::memory_mib).collect()
+    }
+
+    #[test]
+    fn a_sized_agent_resumes_and_forks_at_its_size_and_a_purge_forgets_it() {
+        let rt = FakeRuntime::default();
+        let snaps = FakeSnaps::with(&[("r1", Volume::Subvolume)]);
+        let fleet = snap_fleet(&rt, &snaps, &[]).with_memory_sizes(Arc::new(FakeSizes::default()));
+        let r1 = agent("r1");
+        assert!(matches!(
+            fleet.create_attached(&r1, None, &big()),
+            Ok(State::Running)
+        ));
+        assert!(matches!(fleet.pause(&r1), Ok(State::Paused)));
+        assert!(matches!(fleet.resume(&r1), Ok(State::Running)));
+        let r2 = agent("r2");
+        assert!(matches!(
+            fleet.fork(&r1, None, &r2, None),
+            Ok(State::Running)
+        ));
+        assert!(matches!(fleet.create(&id()), Ok(State::Running)));
+        assert_eq!(
+            booted_sizes(&rt),
+            [Some(6144), Some(6144), Some(6144), None],
+            "create, resume, fork, then a plain create at the default"
+        );
+        assert_eq!(fleet.memory_mib(&r2).ok().flatten(), Some(6144));
+        let _ = fleet.destroy(&r1, true);
+        assert_eq!(fleet.memory_mib(&r1).ok().flatten(), None);
+    }
+
+    #[test]
+    fn admission_counts_each_agent_at_its_recorded_size() {
+        let rt = FakeRuntime::default();
+        let fleet = Fleet::new(&rt, FakeStore::default())
+            .with_admission(Box::new(Shm9000), 512)
+            .with_memory_sizes(Arc::new(FakeSizes::default()));
+        let sized = Shape {
+            image: None,
+            memory_mib: Some(2048),
+        };
+        // Two 2048 guests and one default 4096: 8192 + 512 <= 9000.
+        assert!(fleet.create_attached(&agent("x1"), None, &sized).is_ok());
+        assert!(fleet.create_attached(&agent("x2"), None, &sized).is_ok());
+        assert!(matches!(fleet.create(&agent("x3")), Ok(State::Running)));
+        let report = fleet.capacity().ok().flatten();
+        assert_eq!(
+            report.map(|r| (r.running_agents, r.committed_mib)),
+            Some((3, 8192))
+        );
+        // A 6144 guest is refused for its own size, not the default.
+        let r = fleet.create_attached(&agent("x4"), None, &big());
+        assert!(
+            matches!(
+                r,
+                Err(FleetError::NoCapacity(Shortfall {
+                    needed_mib: 14848,
+                    ..
+                }))
+            ),
+            "{r:?}"
+        );
+        // A paused sized agent resumes against its own size.
+        let _ = fleet.pause(&agent("x3"));
+        let _ = fleet.pause(&agent("x1"));
+        assert!(fleet.create_attached(&agent("x4"), None, &big()).is_ok());
+        assert!(matches!(
+            fleet.resume(&agent("x1")),
+            Err(FleetError::NoCapacity(Shortfall {
+                needed_mib: 10752,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn naming_a_size_without_a_record_is_refused_before_anything_happens() {
+        let rt = FakeRuntime::default();
+        let fleet = Fleet::new(&rt, FakeStore::default());
+        let r = fleet.create_attached(&id(), None, &big());
+        assert!(matches!(r, Err(FleetError::SizesOff)));
         assert_eq!(fleet.state(&id()).ok().flatten(), None);
         assert!(rt.calls.borrow().is_empty());
     }

@@ -39,6 +39,7 @@ fn runtime(b: &Backup) -> Rt {
             command_timeout: Some(Duration::from_secs(120)),
             trace: std::env::var_os("AC_TRACE").is_some(),
             limits: Default::default(),
+            default_guest_mib: None,
             cgroup_root: "/sys/fs/cgroup".into(),
         },
     )

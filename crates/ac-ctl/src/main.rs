@@ -10,7 +10,8 @@
 //! `AC_AGENT_MEMORY_MIB` and `AC_AGENT_DISK_GIB`, ADR-023). `doctor`: 0 all ok, 1 warnings, 4
 //! errors found (2: bad usage, or it could not run). `tune`: 0 shown or applied, 1 refused or failed.
 //! `create` records `--image` as the agent's image (card #1627): every later resume or fork, here
-//! or through the gateway, boots from it whatever `--image` or `AC_IMAGE` says then.
+//! or through the gateway, boots from it whatever `--image` or `AC_IMAGE` says then. A create here
+//! is a default-sized guest; resume and fork keep the size an agent was created with (ADR-033).
 
 mod args;
 mod backup;
@@ -31,9 +32,10 @@ use ac_ctr::{CtrConfig, CtrRuntime, Network};
 use ac_domain::tune::edit::stamp;
 use ac_domain::tune::{recommend, HostFacts};
 use ac_domain::{AgentLimits, ImageRef};
-use ac_fleet::{Fleet, FleetError};
+use ac_fleet::{Fleet, FleetError, Shape};
 use ac_ports::PortError;
 use ac_store::images::ImageFile;
+use ac_store::memory::MemoryFile;
 use ac_store::mirror::Mirrored;
 use ac_store::EngineStore;
 use args::{Action, Cli, Command, Doctor, Job, Snap, Tune, USAGE};
@@ -117,8 +119,12 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
         setting(k, |k| std::env::var(k).ok(), gateway_env.as_deref())
     })?;
     // Only booting needs the guest's size; recovery commands must work without a Kata config.
-    if boots(&cli.job) && limits.memory_mib.is_some() {
-        limits.check(capacity.guest()?.0)?;
+    let default_guest_mib = match boots(&cli.job) {
+        true => Some(capacity.guest()?.0),
+        false => None,
+    };
+    if let (Some(guest), Some(_)) = (default_guest_mib, limits.memory_mib) {
+        limits.check(guest)?;
     }
     let cfg = CtrConfig {
         ctr_bin: cli.ctr.clone(),
@@ -136,6 +142,7 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
         command_timeout: Some(std::time::Duration::from_secs(120)),
         trace: std::env::var_os("AC_TRACE").is_some(),
         limits,
+        default_guest_mib,
         cgroup_root: "/sys/fs/cgroup".into(),
     };
     let margin = env_mib("AC_SHM_MARGIN_MIB")?.unwrap_or(512);
@@ -155,7 +162,10 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
     let fleet = Fleet::new(CtrRuntime::new(LinuxSpawner, cfg), store)
         .with_admission(Box::new(capacity), margin)
         .with_snapshots(snapshots, max)
-        .with_images(images);
+        .with_images(images)
+        .with_memory_sizes(std::sync::Arc::new(MemoryFile::new(
+            ac_store::memory::path(&cli.data),
+        )));
     let (action, id) = match &cli.job {
         Job::Agent(action, id) => (*action, id),
         Job::Snap(op) => return Ok(snap(&fleet, op)?),
@@ -172,7 +182,13 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
         }
     };
     let state = match action {
-        Action::Create => fleet.create_attached(id, None, Some(&image))?,
+        Action::Create => {
+            let shape = Shape {
+                image: Some(image),
+                memory_mib: None,
+            };
+            fleet.create_attached(id, None, &shape)?
+        }
         Action::Pause => fleet.pause(id)?,
         Action::Resume => fleet.resume(id)?,
         Action::Destroy { purge } => fleet.destroy(id, purge)?,

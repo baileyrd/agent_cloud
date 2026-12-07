@@ -159,6 +159,12 @@ pub const ROUTES: &[Rule] = &[
                 false,
                 "An image name from the operator's allowlist (such as desktop); kept on resume.",
             ),
+            arg(
+                "memory",
+                Kind::Text,
+                false,
+                "A guest memory size name from the operator's list (such as big); kept on resume.",
+            ),
         ],
     }),
     offer(rule("DELETE", A, S(AgentsWrite), Some("destroy")), Tool {

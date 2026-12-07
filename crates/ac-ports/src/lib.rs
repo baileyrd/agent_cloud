@@ -29,14 +29,27 @@ impl std::error::Error for PortError {}
 
 /// What one boot of an agent's VM gets: the environment that carries its proxy credential
 /// (ADR-016), overriding the image's credential-less proxy variables, and the agent's recorded
-/// image (`None`: the runtime's default). `Debug` shows the env names only, never a value.
+/// image (`None`: the runtime's default) and guest size (`None`: the host's default, ADR-033).
+/// `Debug` shows the env names only, never a value.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Boot {
     env: Vec<(String, String)>,
     image: Option<ImageRef>,
+    memory_mib: Option<u64>,
 }
 
 impl Boot {
+    /// Boot a guest of `mib` instead of the host's default size; `None` keeps the default.
+    pub fn with_memory(mut self, mib: Option<u64>) -> Self {
+        self.memory_mib = mib;
+        self
+    }
+
+    /// The guest size in MiB; `None`: the host's default.
+    pub fn memory_mib(&self) -> Option<u64> {
+        self.memory_mib
+    }
+
     /// Boot from `image` instead of the runtime's default; `None` keeps the default.
     pub fn with_image(mut self, image: Option<ImageRef>) -> Self {
         self.image = image;
@@ -63,7 +76,11 @@ impl Boot {
 impl fmt::Debug for Boot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
-        write!(f, "Boot {{ env: {names:?}, image: {:?} }}", self.image)
+        write!(
+            f,
+            "Boot {{ env: {names:?}, image: {:?}, memory_mib: {:?} }}",
+            self.image, self.memory_mib
+        )
     }
 }
 
@@ -183,6 +200,17 @@ pub trait Images {
     fn set_image(&self, id: &AgentId, image: Option<&ImageRef>) -> Result<(), PortError>;
 }
 
+/// Each agent's recorded guest size in MiB (ADR-033): set at create, read by every resume, fork
+/// and admission.
+pub trait MemorySizes {
+    /// `id`'s size; `None`: no record, so the host's default.
+    fn memory_mib(&self, id: &AgentId) -> Result<Option<u64>, PortError>;
+    /// Every recorded size, by agent id.
+    fn all(&self) -> Result<ac_domain::memory::Sizes, PortError>;
+    /// Record `id`'s size; `None` removes the record.
+    fn set_memory_mib(&self, id: &AgentId, mib: Option<u64>) -> Result<(), PortError>;
+}
+
 /// Durable record of jobs (ADR-010): states, times, exit codes. Agent-written output is not kept
 /// here.
 pub trait JobStore {
@@ -234,7 +262,7 @@ mod tests {
             Boot::default().with_env("HTTPS_PROXY", "http://a1:s3cr3t@10.89.0.1:3128".into());
         assert_eq!(
             format!("{boot:?}"),
-            r#"Boot { env: ["HTTPS_PROXY"], image: None }"#
+            r#"Boot { env: ["HTTPS_PROXY"], image: None, memory_mib: None }"#
         );
         assert_eq!(boot.env()[0].1, "http://a1:s3cr3t@10.89.0.1:3128");
     }

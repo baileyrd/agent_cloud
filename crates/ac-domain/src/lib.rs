@@ -12,6 +12,7 @@ pub mod image;
 pub mod job;
 pub mod lifecycle;
 pub mod limits;
+pub mod memory;
 pub mod schedule;
 pub mod state;
 pub mod tune;

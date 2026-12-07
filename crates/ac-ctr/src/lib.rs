@@ -32,6 +32,8 @@ use platform::process::{Command, EnvSpec, ExitStatus, Spawner, Stdio};
 pub use exec::{Closed, Exec};
 
 const KATA: &str = "io.containerd.kata.v2";
+/// Kata's per-sandbox guest size (ADR-033); `enable_annotations` must allow `default_memory`.
+pub const MEMORY_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_memory";
 const WORKSPACE_MOUNT: &str = "/workspace";
 const CNI_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Exec ids the gateway's own long-lived execs start with, so leftovers can be found. Every own
@@ -142,6 +144,10 @@ pub struct CtrConfig {
     pub trace: bool,
     /// Limits every boot applies (ADR-023); the default limits nothing.
     pub limits: AgentLimits,
+    /// The default guest size `limits` were set for. A boot of another size (ADR-033) gets the
+    /// same memory overhead above its own size; without it such a boot is refused when memory is
+    /// limited.
+    pub default_guest_mib: Option<u64>,
     /// Where cgroup v2 is mounted (`/sys/fs/cgroup`). Each sandbox's cgroup is
     /// `<cgroup_root>/<namespace>/<id>`.
     pub cgroup_root: PathBuf,
@@ -622,7 +628,7 @@ impl<S: Spawner> CtrRuntime<S> {
             .map_err(|e| with_cleanup(e, self.undo_start(op, id, net)))?;
         // The VM runs now, so containerd must drop the task too, as `stop` does; every step
         // runs even if an earlier one fails, so a failed delete still kills the VM.
-        self.limit_cgroup(op, id).map_err(|e| {
+        self.limit_cgroup(op, id, boot.memory_mib()).map_err(|e| {
             let task = self.ctr_gone_ok(op, &os(&["task", "delete", "--force", id.as_str()]));
             let undo = [task, self.undo_start(op, id, net)];
             with_cleanup(e, undo.into_iter().collect())
@@ -898,6 +904,12 @@ impl<S: Spawner> CtrRuntime<S> {
         if let Some(file) = &env_file {
             args.extend(["--env-file".to_owned(), file.0.display().to_string()]);
         }
+        if let Some(mib) = boot.memory_mib() {
+            args.extend([
+                "--annotation".to_owned(),
+                format!("{MEMORY_ANNOTATION}={mib}"),
+            ]);
+        }
         let image = boot.image().map_or(self.cfg.image.as_str(), |i| i.as_str());
         args.extend([image.to_owned(), id.to_string()]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -955,6 +967,7 @@ mod tests {
             command_timeout: None,
             trace: false,
             limits: AgentLimits::default(),
+            default_guest_mib: None,
             cgroup_root: root.join("cgroup"),
         }
     }
@@ -1189,6 +1202,49 @@ mod tests {
             "+cpu +memory"
         );
         assert_eq!(programs(&log).last().map(String::as_str), Some("ctr"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_sized_boot_names_its_memory_and_keeps_the_same_overhead() {
+        let (mut rt, log, root) = rt(ExitStatus::Code(0));
+        let cg = limited(&mut rt, &root, "13401\n");
+        rt.cfg.default_guest_mib = Some(2048);
+        assert!(rt
+            .create(&id(), &Boot::default().with_memory(Some(6144)))
+            .is_ok());
+        let run = argv(&log)
+            .into_iter()
+            .find(|a| a.iter().any(|x| x == "run"))
+            .unwrap_or_default();
+        let want = format!("{MEMORY_ANNOTATION}=6144");
+        assert!(
+            run.windows(2).any(|w| w == ["--annotation", want.as_str()]),
+            "{run:?}"
+        );
+        // 2560 for a 2048 guest is 512 over it; a 6144 guest gets 6656.
+        assert_eq!(read(&cg.join("memory.max")), (6656u64 << 20).to_string());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_sized_boot_without_the_default_size_is_refused_under_a_memory_limit() {
+        let (mut rt, _log, root) = rt(ExitStatus::Code(0));
+        let cg = limited(&mut rt, &root, "13401\n");
+        let err = rt
+            .create(&id(), &Boot::default().with_memory(Some(6144)))
+            .err();
+        let cause = err.map(|e| e.cause).unwrap_or_default();
+        assert!(cause.contains("default_guest_mib"), "{cause}");
+        assert!(!cg.join("memory.max").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_default_boot_has_no_annotation() {
+        let (rt, log, root) = rt(ExitStatus::Code(0));
+        assert!(rt.create(&id(), &Boot::default()).is_ok());
+        assert!(!argv(&log).iter().flatten().any(|a| a == "--annotation"));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -29,6 +29,11 @@
 //! allowlist ([`Api::with_images`], `AC_IMAGES`); without one the agent boots on `AC_IMAGE`. The
 //! agent's image is recorded, so every resume and fork boots from it. An unknown name is 400.
 //!
+//! Memory sizes (ADR-033): a create may carry `{"memory":"<name>"}`, a name from the operator's
+//! list ([`Api::with_memory_sizes`], `AC_MEMORY_SIZES`); without one the guest is the host's
+//! default. The size is recorded like the image, admitted at its own size, and shown as
+//! `memory_mib` in the agent's record. An unknown name is 400.
+//!
 //! MCP (ADR-017): `POST /api/v1/mcp` serves these routes, and the job and history ones, as tools
 //! ([`mcp`]).
 //!
@@ -58,7 +63,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ac_domain::{AgentId, CheckpointId, ImageRef, Label, ProfileName, Shortfall, State};
-use ac_fleet::{Fleet, FleetError, Reserved};
+use ac_fleet::{Fleet, FleetError, Reserved, Shape};
 use ac_ports::{PortError, Runtime, SessionStore};
 use egress::Profiles;
 use rusty_json::Value;
@@ -196,6 +201,7 @@ pub struct Api<R, S> {
     egress: Option<Arc<dyn Profiles>>,
     booting: Booting,
     images: BTreeMap<String, ImageRef>,
+    sizes: ac_domain::memory::SizeList,
 }
 
 impl<R: Runtime, S: SessionStore> Api<R, S> {
@@ -208,7 +214,15 @@ impl<R: Runtime, S: SessionStore> Api<R, S> {
             egress: None,
             booting: Booting::default(),
             images: BTreeMap::new(),
+            sizes: BTreeMap::new(),
         }
+    }
+
+    /// Let a create name one of `sizes` (name to MiB); the fleet records it. Empty: a create
+    /// naming any size is refused.
+    pub fn with_memory_sizes(mut self, sizes: ac_domain::memory::SizeList) -> Self {
+        self.sizes = sizes;
+        self
     }
 
     /// Let a create name one of `images` (name to image); the fleet records it. Empty: a create
@@ -458,8 +472,17 @@ impl<R: Runtime, S: SessionStore> Api<R, S> {
         body: &[u8],
         may_attach: bool,
     ) -> Result<Creation<R>, Reply> {
-        let Create { profiles, image } = Create::parse(body)?;
-        let image = image.map(|name| self.allowed_image(&name)).transpose()?;
+        let Create {
+            profiles,
+            image,
+            memory,
+        } = Create::parse(body)?;
+        let shape = Shape {
+            image: image
+                .map(|name| self.allowed_image(&name).cloned())
+                .transpose()?,
+            memory_mib: memory.map(|name| self.allowed_size(&name)).transpose()?,
+        };
         if let Some(p) = &profiles {
             if !p.is_empty() && !may_attach {
                 return Err(error(
@@ -476,7 +499,7 @@ impl<R: Runtime, S: SessionStore> Api<R, S> {
         self.jobs.settle(id);
         let reserved = self
             .fleet
-            .reserve(id, profiles.as_deref(), image)
+            .reserve(id, profiles.as_deref(), &shape)
             .map_err(|e| map_error(&e))?;
         set.insert(id.clone());
         Ok(Creation {
@@ -497,6 +520,22 @@ impl<R: Runtime, S: SessionStore> Api<R, S> {
             error(
                 400,
                 &format!("image {name:?} is not allowed; allowed: {allowed}"),
+            )
+        })
+    }
+
+    /// The size listed as `name`, in MiB; 400 naming the listed ones otherwise.
+    fn allowed_size(&self, name: &str) -> Result<u64, Reply> {
+        self.sizes.get(name).copied().ok_or_else(|| {
+            let names: Vec<&str> = self.sizes.keys().map(String::as_str).collect();
+            let allowed = match names.is_empty() {
+                true => "none (AC_MEMORY_SIZES is empty)".to_owned(),
+                false => names.join(", "),
+            };
+            let name: String = name.chars().take(40).collect();
+            error(
+                400,
+                &format!("memory size {name:?} is not allowed; allowed: {allowed}"),
             )
         })
     }
@@ -834,18 +873,25 @@ pub struct Create {
     pub profiles: Option<Vec<ProfileName>>,
     /// The allowlisted image name to boot from; `None`: the default image.
     pub image: Option<String>,
+    /// The listed memory size name (ADR-033); `None`: the default guest.
+    pub memory: Option<String>,
 }
 
 impl Create {
-    /// Parse a create's body; the image name is checked against the allowlist later.
+    /// Parse a create's body; the image and size names are checked against their lists later.
     pub fn parse(body: &[u8]) -> Result<Self, Reply> {
-        let value = members(body, &["egress_profiles", "image"])?;
+        let value = members(body, &["egress_profiles", "image", "memory"])?;
         let profiles = match &value {
             Some(v) => profile_list(v, "egress_profiles")?,
             None => None,
         };
         let image = text(value.as_ref(), "image")?.map(str::to_owned);
-        Ok(Self { profiles, image })
+        let memory = text(value.as_ref(), "memory")?.map(str::to_owned);
+        Ok(Self {
+            profiles,
+            image,
+            memory,
+        })
     }
 }
 
@@ -983,7 +1029,7 @@ fn flag(query: &str, name: &str) -> Option<bool> {
     }
 }
 
-impl<R, S> Api<R, S> {
+impl<R: Runtime, S: SessionStore> Api<R, S> {
     fn agent(&self, id: &AgentId, state: State, status: u16) -> Reply {
         Reply {
             status,
@@ -998,14 +1044,22 @@ impl<R, S> Api<R, S> {
             .lock()
             .is_ok_and(|set| set.contains(id.as_str()));
         let health = if sick { r#","health":"unhealthy""# } else { "" };
-        format!(r#"{{"id":"{id}","state":"{state}"{health}}}"#)
+        let memory = match self.fleet.memory_mib(id) {
+            Ok(Some(mib)) => format!(r#","memory_mib":{mib}"#),
+            Ok(None) => String::new(),
+            Err(e) => {
+                eprintln!("ac-gateway: agent {id}: reading its memory size: {e}");
+                String::new()
+            }
+        };
+        format!(r#"{{"id":"{id}","state":"{state}"{health}{memory}}}"#)
     }
 }
 
 fn map_error(e: &FleetError) -> Reply {
     let status = match e {
         FleetError::NotFound(_) | FleetError::NoCheckpoint(..) | FleetError::SnapshotsOff => 404,
-        FleetError::ImagesOff => 400,
+        FleetError::ImagesOff | FleetError::SizesOff => 400,
         FleetError::AlreadyExists(_) | FleetError::Illegal(_) | FleetError::Refused(_) => 409,
         FleetError::NoCapacity(s) => return no_capacity(s),
         FleetError::Port(_) => 500,
@@ -1461,6 +1515,61 @@ mod tests {
         assert_eq!(call(&a, "POST", "/api/v1/agents/a1").0, 201);
         assert_eq!(image("a1").ok().flatten(), None, "no image named: AC_IMAGE");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sized_agent_created_over_the_api_keeps_its_size_and_shows_it() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ac-gw-sizes-{}-{n}", std::process::id()));
+        let file = Arc::new(ac_store::memory::MemoryFile::new(ac_store::memory::path(
+            &dir,
+        )));
+        let a = Api::new(Fleet::new(Rt { fail: false }, Store::default()).with_memory_sizes(file))
+            .with_memory_sizes(BTreeMap::from([("big".to_owned(), 6144)]));
+        let (status, reply) = send(
+            &a,
+            "POST",
+            "/api/v1/agents/r0",
+            r#"{"memory":"huge"}"#,
+            false,
+        );
+        assert_eq!(status, 400, "{reply}");
+        assert!(reply.contains("allowed: big"), "{reply}");
+        assert_eq!(
+            call(&a, "GET", "/api/v1/agents/r0").0,
+            404,
+            "nothing created"
+        );
+        let (status, reply) = send(
+            &a,
+            "POST",
+            "/api/v1/agents/r1",
+            r#"{"memory":"big"}"#,
+            false,
+        );
+        assert_eq!(status, 201, "{reply}");
+        assert!(reply.contains(r#""memory_mib":6144"#), "{reply}");
+        assert_eq!(call(&a, "POST", "/api/v1/agents/r1/pause").0, 200);
+        let (status, reply) = call(&a, "POST", "/api/v1/agents/r1/resume");
+        assert_eq!(status, 200, "{reply}");
+        assert!(reply.contains(r#""memory_mib":6144"#), "{reply}");
+        let (_, plain) = call(&a, "POST", "/api/v1/agents/a1");
+        assert!(!plain.contains("memory_mib"), "{plain}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn naming_a_size_without_a_list_is_refused() {
+        let (status, reply) = send(
+            &api(false),
+            "POST",
+            "/api/v1/agents/r1",
+            r#"{"memory":"big"}"#,
+            false,
+        );
+        assert_eq!(status, 400, "{reply}");
+        assert!(reply.contains("AC_MEMORY_SIZES is empty"), "{reply}");
     }
 
     #[test]

@@ -107,6 +107,17 @@ impl AgentLimits {
         }
     }
 
+    /// These limits for a guest of `guest_mib` when they were set for guests of `default_mib`:
+    /// a bigger guest keeps the same memory overhead above it (ADR-033).
+    pub fn for_guest(&self, default_mib: u64, guest_mib: u64) -> Self {
+        Self {
+            memory_mib: self
+                .memory_mib
+                .map(|m| crate::memory::limit_for(m, default_mib, guest_mib)),
+            ..*self
+        }
+    }
+
     /// Whether CPU or memory is limited, so the sandbox's cgroup is written.
     pub fn has_cgroup(&self) -> bool {
         self.cpus.is_some() || self.memory_mib.is_some()

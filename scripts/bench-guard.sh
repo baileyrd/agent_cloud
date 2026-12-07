@@ -187,7 +187,7 @@ bundle() {
     fi
     runuser -u "$SUDO_USER" -- sh -c 'git -C "$1" archive HEAD | tar -x -C "$2" && cd "$2" &&
         cargo vendor --offline --locked vendor > .vendor.toml 2> vendor.log && mkdir -p .cargo &&
-        cat .vendor.toml >> .cargo/config.toml && rm .vendor.toml' \
+        { [ ! -s .cargo/config.toml ] || echo; cat .vendor.toml; } >> .cargo/config.toml && rm .vendor.toml' \
         sh "$from" "$SRC" || { echo "source bundle: $(tail -n 3 "$SRC/vendor.log" 2>/dev/null)"; return 1; }
     echo "sources: $(du -sm "$SRC" | cut -f1) MiB, $(ls "$SRC/vendor" | wc -l) vendored crates"
 }

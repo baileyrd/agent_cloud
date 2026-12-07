@@ -11,7 +11,9 @@
 # workspace run `cargo fetch --locked` in it first, so vendoring works offline. --kinds: which of the two
 # cargo builds to run (concurrent runs the first). --cmd: not cargo: each run copies the sources (nothing
 # vendored) to a fresh /workspace/run and runs `sh -c CMD` there, e.g. a CMake build; it must need no
-# network, and the image must have its toolchain. --env: variables for the build, e.g.
+# network, and the image must have its toolchain. --env: build settings, only these two (they are
+# kept in the run's evidence, so nothing else, and no secret, can be passed this way):
+# CARGO_BUILD_JOBS=<1-64> and CARGO_PROFILE_RELEASE_LTO=<false|true|off|thin|fat>, e.g.
 # 'CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_LTO=false' (names A-Z0-9_, values without spaces or quotes).
 # matrix: per size, a fresh rb-1 runs the release build --reps times, then the test build --reps
 # times; the host page cache is dropped before boot and before the first build (the cold run).
@@ -53,8 +55,11 @@ case $STAGE in
 esac
 [ -n "$STAGE" ] || { sed -n '3,4p' "$0" | sed 's/^# *//' >&2; exit 2; }
 case $SIZES$VCPUS$REPS$MAX_N in *[!0-9\ ]*) echo "numbers only" >&2; exit 2 ;; esac
-for kv in $BUILD_ENV; do
-    [[ $kv =~ ^[A-Z_][A-Z0-9_]*=[A-Za-z0-9._/:,+-]*$ ]] || { echo "--env: K=V words, got '$kv'" >&2; exit 2; }
+# Split without globbing; a refused word is not echoed, so a mistyped secret stays out of the logs.
+read -ra ENV_WORDS <<< "$BUILD_ENV"
+for kv in "${ENV_WORDS[@]}"; do
+    [[ $kv =~ ^CARGO_BUILD_JOBS=([1-9]|[1-5][0-9]|6[0-4])$ || $kv =~ ^CARGO_PROFILE_RELEASE_LTO=(false|true|off|thin|fat)$ ]] ||
+        { echo "--env: only CARGO_BUILD_JOBS=<1-64> and CARGO_PROFILE_RELEASE_LTO=<false|true|off|thin|fat>" >&2; exit 2; }
 done
 if [ -n "$BUILD_CMD" ]; then
     KINDS=cmd BUNDLE_VENDOR=0
@@ -169,7 +174,7 @@ restore() {
 # --- the build -----------------------------------------------------------------------------------
 BUILD=$OUT/build.py
 [ -z "$BUILD_CMD" ] || printf '%s\n' "$BUILD_CMD" > "$OUT/cmd"
-printf '%s\n' $BUILD_ENV > "$OUT/env"  # one K=V per line, may be empty
+printf '%s\n' "${ENV_WORDS[@]}" > "$OUT/env"  # one K=V per line, may be empty
 cat > "$BUILD" <<'PY'
 import os, resource, shutil, subprocess, sys, threading, time
 

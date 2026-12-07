@@ -1705,8 +1705,8 @@ the reporting CPU cost under real builds.
 
 
 ## ADR-033: A create may name a bigger guest memory size
-**Status:** proposed (2026-12-07). Mill Board card #1059. Nano chose a per-agent size over raising the default
-or parking it (project thread, 2026-12-07).
+**Status:** accepted as a design (Nano, 2026-12-07); not built. Mill Board card #1059. Nano chose a per-agent size
+over raising the default or parking it, then accepted this record (project thread, 2026-12-07).
 **Context:** every agent gets Kata's `default_memory` (2048, ADR-012) and one `AC_AGENT_MEMORY_MIB`
 (`memory.max`, ADR-023). That fits Claude Code, this repo's builds and a medium C++ build. A large Rust workspace
 does not: nushell's release build was OOM-killed in the guest at 2048 and 3072, also at 2048 with LTO off and one

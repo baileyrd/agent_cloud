@@ -55,8 +55,9 @@ case $STAGE in
 esac
 [ -n "$STAGE" ] || { sed -n '3,4p' "$0" | sed 's/^# *//' >&2; exit 2; }
 case $SIZES$VCPUS$REPS$MAX_N in *[!0-9\ ]*) echo "numbers only" >&2; exit 2 ;; esac
-# Split without globbing; a refused word is not echoed, so a mistyped secret stays out of the logs.
-read -ra ENV_WORDS <<< "$BUILD_ENV"
+# Split the whole value (newlines too) without globbing; a refused word is not echoed, so a
+# mistyped secret stays out of the logs. Every non-blank character is in a checked word.
+read -ra ENV_WORDS -d '' < <(printf '%s' "$BUILD_ENV")
 for kv in "${ENV_WORDS[@]}"; do
     [[ $kv =~ ^CARGO_BUILD_JOBS=([1-9]|[1-5][0-9]|6[0-4])$ || $kv =~ ^CARGO_PROFILE_RELEASE_LTO=(false|true|off|thin|fat)$ ]] ||
         { echo "--env: only CARGO_BUILD_JOBS=<1-64> and CARGO_PROFILE_RELEASE_LTO=<false|true|off|thin|fat>" >&2; exit 2; }

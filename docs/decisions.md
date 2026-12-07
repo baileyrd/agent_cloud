@@ -1721,9 +1721,13 @@ Raising the default to 4096 would admit 3 agents here instead of 7 and is not sh
 - *Boot:* `ctr run --annotation io.katacontainers.config.hypervisor.default_memory=<MiB>` for a sized agent.
   Kata takes it only when `enable_annotations` in `[hypervisor.qemu]` lists `default_memory`. With
   `AC_MEMORY_SIZES` set the gateway refuses to start unless that holds and every size is at most
-  `default_maxmemory`, and `ac-ctl doctor` checks the same. The first step of the build is a spike on
-  BaileyServ that the annotation reaches QEMU through `ctr` (guest `MemTotal`); if it does not, stop and
-  revise this ADR (fallback below).
+  `default_maxmemory`, and `ac-ctl doctor` checks the same.
+  *Spike, BaileyServ 2026-12-07 (containerd/ctr 2.4.2, Kata 3.26.0):* `ctr run --annotation
+  io.katacontainers.config.hypervisor.default_memory=3072` gave that guest MemTotal 2,960,020 kB, QEMU
+  `-m 3072M,slots=10,maxmem=9216M` and a 3072M `/dev/shm` backing file; a guest without it stayed at 2048 (MemTotal
+  1,930,908 kB). The host's `enable_annotations = [".*"]` (Fedora's packaged default) already allows it, so the
+  startup check matters only on hosts with a narrower list; a disallowed annotation was not tried. Not tried:
+  other sizes, a size above `default_maxmemory`, a launch through the gateway.
 - *Admission (ADR-012):* count each agent at its recorded size instead of one guest size for all. The capacity
   figure "how many more" stays in default-sized agents; a sized create's shortfall names its own size.
 - *`memory.max` (ADR-023):* a sized agent gets its size plus the same overhead as a default one
@@ -1734,7 +1738,7 @@ Raising the default to 4096 would admit 3 agents here instead of 7 and is not sh
 **Acceptance:** with `big=6144`, nushell's release build (`real-build-bench.sh`, at 2 vCPUs) finishes in a `big`
 agent without a guest OOM or the host guard stopping it, while default agents and admission are unchanged.
 **Alternatives considered:**
-- *Raise `default_memory`.* Every agent pays for the rare big build; 4096 admits 3 here and was not enough.
+- *Raise `default_memory`.* Every agent pays for the rare big build; 4096 admits 3 here and was not shown to be enough (its run was inconclusive).
 - *Cargo knobs inside 2048.* Measured: LTO off and one job still OOM.
 - *Free-form `memory_mib` at create.* Lets any token with create ask for most of the host; named sizes keep
   that the operator's choice.

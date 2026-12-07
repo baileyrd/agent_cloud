@@ -282,8 +282,11 @@ option today:
   admitted against `/dev/shm` like any other agent, with `memory.max` raised to match). The create API has no
   per-agent memory override now; every agent gets Kata's `default_memory` and the one `AC_AGENT_MEMORY_MIB`.
 - *Measured, does not fit:* inside a 2048 agent, `CARGO_PROFILE_RELEASE_LTO=false` (`--env`), with cargo's
-  default jobs and with `CARGO_BUILD_JOBS=1`. Both were OOM-killed in the guest (2026-12-07, one run each,
-  `SWAP_PAGES_S=65536`, raw data `/var/tmp/ac-rb-20261207-060711` and `-063340`). With one job a single rustc
+  default jobs and with `CARGO_BUILD_JOBS=1`. Both were OOM-killed in the guest (2026-12-07, BaileyServ, one
+  run each from this branch's bench, `SWAP_PAGES_S=65536`). Evidence, kept on BaileyServ only: LTO off in
+  `/var/tmp/ac-rb-20261207-060711`, one job in `/var/tmp/ac-rb-20261207-063340` (guest build log and memory
+  samples in `-063340-guest`). The table rows are those runs' `runs.csv` rows as the run reported them; they
+  were not re-checked against the raw files from outside the host. With one job a single rustc
   compiling `polars-core` reached 1.56 GiB of a 1,885 MiB guest, so fewer jobs cannot help; other compiler
   settings (codegen units, a lower opt-level) were not tried. A large Rust workspace needs a bigger guest.
 

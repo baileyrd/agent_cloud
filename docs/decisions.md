@@ -1703,3 +1703,44 @@ returned memory. The balloon has `deflate-on-oom=on`, and Kata never inflates it
 `sudo scripts/fix-kata-initrd.sh`, set the key, and new VMs and resumed agents pick it up. Not yet measured:
 the reporting CPU cost under real builds.
 
+
+## ADR-033: A create may name a bigger guest memory size
+**Status:** proposed (2026-12-07). Mill Board card #1059. Nano chose a per-agent size over raising the default
+or parking it (project thread, 2026-12-07).
+**Context:** every agent gets Kata's `default_memory` (2048, ADR-012) and one `AC_AGENT_MEMORY_MIB`
+(`memory.max`, ADR-023). That fits Claude Code, this repo's builds and a medium C++ build. A large Rust workspace
+does not: nushell's release build was OOM-killed in the guest at 2048 and 3072, also at 2048 with LTO off and one
+cargo job (one rustc reached 1.56 GiB), and the 4096 run was inconclusive (sizing.md, "Bigger builds").
+Raising the default to 4096 would admit 3 agents here instead of 7 and is not shown to be enough.
+**Decision.**
+- *Named sizes, not free-form:* `AC_MEMORY_SIZES` in `gateway.env`, comma-separated `<name>=<MiB>` (for
+  example `big=6144`), parsed like `AC_IMAGES` (#1627). A create may send `{"memory": "<name>"}`; an unknown
+  name is 400. No name keeps today's guest. The operator bounds what a token can ask for.
+- *Recorded per agent:* the size name and MiB go in `$AC_DATA/state/memory` beside `state/images`, are reused on
+  resume and inherited by a fork, and are in state backups. An existing agent's size does not change.
+- *Boot:* `ctr run --annotation io.katacontainers.config.hypervisor.default_memory=<MiB>` for a sized agent.
+  Kata takes it only when `enable_annotations` in `[hypervisor.qemu]` lists `default_memory`. With
+  `AC_MEMORY_SIZES` set the gateway refuses to start unless that holds and every size is at most
+  `default_maxmemory`, and `ac-ctl doctor` checks the same. The first step of the build is a spike on
+  BaileyServ that the annotation reaches QEMU through `ctr` (guest `MemTotal`); if it does not, stop and
+  revise this ADR (fallback below).
+- *Admission (ADR-012):* count each agent at its recorded size instead of one guest size for all. The capacity
+  figure "how many more" stays in default-sized agents; a sized create's shortfall names its own size.
+- *`memory.max` (ADR-023):* a sized agent gets its size plus the same overhead as a default one
+  (`AC_AGENT_MEMORY_MIB` minus the default guest, 512 on BaileyServ). #1059 saw that overhead bind first under a
+  big build (virtiofsd page cache), so the acceptance run measures it and may raise it.
+- *Surfaces:* the agent's size shows in `GET /agents/{id}`, the agents page and MCP's create tool (a `memory`
+  argument limited to the configured names).
+**Acceptance:** with `big=6144`, nushell's release build (`real-build-bench.sh`, at 2 vCPUs) finishes in a `big`
+agent without a guest OOM or the host guard stopping it, while default agents and admission are unchanged.
+**Alternatives considered:**
+- *Raise `default_memory`.* Every agent pays for the rare big build; 4096 admits 3 here and was not enough.
+- *Cargo knobs inside 2048.* Measured: LTO off and one job still OOM.
+- *Free-form `memory_mib` at create.* Lets any token with create ask for most of the host; named sizes keep
+  that the operator's choice.
+- *A second Kata runtime handler with its own config (for example `kata-big`).* Works without annotations, but
+  needs containerd config per size and a restart to add one. The fallback if the annotation spike fails.
+**Consequences:** a host can run a few big agents next to the default ones, and admission refuses what does not
+fit, as now. Kata's annotation allowlist widens by one key, which only the gateway sets (agents cannot set
+annotations). State gains one per-agent file.
+**Not now:** vCPU sizes; changing a running or paused agent's size; jobs choosing a size; sizes per token.

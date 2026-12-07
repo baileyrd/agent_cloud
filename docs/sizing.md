@@ -250,6 +250,8 @@ the shipped one plus Fedora's gcc/g++ 16.2, cmake 4.3, rust/cargo 1.100, and Ope
 | nushell | 2048 (1885) | 2 | **guest OOM** at 1102 s | - | 1692 | 27 (1%) | rustc 1297 | 2125 / 1826 |
 | nushell | 3072 (2890) | 2 | **guest OOM** at 1106 s | - | 2720 | 0 | rustc 1758 | 2945 / 2611 |
 | nushell | 4096 (3898) | 2 | stopped by the bench's host guard at 1147 s (memory PSI full 11.8 > 10) | - | - | - | - | - |
+| nushell, LTO off (2026-12-07) | 2048 (1885) | 2 | **guest OOM** at 1312 s | - | 1751 | 0 | rustc 1374 | 1957 / 1924 |
+| nushell, LTO off, 1 job (2026-12-07) | 2048 (1885) | 2 | **guest OOM** at 1983 s (in `polars-core`) | - | 1738 | 1 | rustc 1557 | 2153 / 1666 |
 
 - **2048 holds for C++ and for this repo, not for a large Rust workspace.** CMake's biggest compiler process
   was ~740 MiB and left at least 26% of the guest free. nushell's release build was OOM-killed in the guest
@@ -279,8 +281,11 @@ option today:
 - *Proposed capability, not built:* a per-agent memory size at create (for example `{"memory_mib": 6144}`,
   admitted against `/dev/shm` like any other agent, with `memory.max` raised to match). The create API has no
   per-agent memory override now; every agent gets Kata's `default_memory` and the one `AC_AGENT_MEMORY_MIB`.
-- *Unmeasured:* inside a 2048 agent, `CARGO_BUILD_JOBS=1` and `CARGO_PROFILE_RELEASE_LTO=false`, which trade
-  build time for peak memory. Not measured as of this change; the bench's `--env` option exists to measure it.
+- *Measured, does not fit:* inside a 2048 agent, `CARGO_PROFILE_RELEASE_LTO=false` (`--env`), with cargo's
+  default jobs and with `CARGO_BUILD_JOBS=1`. Both were OOM-killed in the guest (2026-12-07, one run each,
+  `SWAP_PAGES_S=65536`, raw data `/var/tmp/ac-rb-20261207-060711` and `-063340`). With one job a single rustc
+  compiling `polars-core` reached 1.56 GiB of a 1,885 MiB guest, so fewer jobs cannot help; other compiler
+  settings (codegen units, a lower opt-level) were not tried. A large Rust workspace needs a bigger guest.
 
 ## Concurrency staircase (run 11:31, 1 run per step)
 

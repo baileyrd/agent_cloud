@@ -34,7 +34,8 @@ scripts() {
 bench_env() {
     for bad in 'AWS_SECRET_ACCESS_KEY=s3cr3t-marker' 'CARGO_BUILD_JOBS=0' 'CARGO_PROFILE_RELEASE_LTO=s3cr3t-marker' \
         'CARGO_BUILD_JOBS=1 GH_TOKEN=s3cr3t-marker' 'CARGO_BUILD_JOBS=*' \
-        $'CARGO_BUILD_JOBS=1\nAWS_SECRET_ACCESS_KEY=s3cr3t-marker' $'CARGO_BUILD_JOBS=1\tX=s3cr3t-marker'; do
+        'CARGO_BUILD_JOBS=1
+AWS_SECRET_ACCESS_KEY=s3cr3t-marker' "$(printf 'CARGO_BUILD_JOBS=1\tX=s3cr3t-marker')"; do
         out=$(bash scripts/real-build-bench.sh matrix --env "$bad" 2>&1) && st=0 || st=$?
         [ "$st" -eq 2 ] || { echo "bench --env '$bad': exit $st, want 2" >&2; return 1; }
         case $out in *s3cr3t-marker*) echo "bench --env echoed a refused value" >&2; return 1 ;; esac

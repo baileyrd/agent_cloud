@@ -277,11 +277,11 @@ the shipped one plus Fedora's gcc/g++ 16.2, cmake 4.3, rust/cargo 1.100, and Ope
 **Verdict.** Keep `default_memory = 2048` as the default: Claude Code, this repo's builds and a medium C++
 build fit with room to spare. A large Rust workspace with LTO needs a bigger agent: more than 3 GiB at 2 vCPUs
 (4 GiB untested to the end), and more than 2 GiB even at 1. Raising the default does not buy it: 4096 admits 3
-agents here instead of 7 and was not shown to be enough. Two possible ways, neither available as an operator
-option today:
+agents here instead of 7 and was not shown to be enough. Two ways were weighed; the first was built, and nushell
+finished in it in one reported run with a raised swap guard:
 - *Built since (ADR-033, PR #75):* a create may name a size from `AC_MEMORY_SIZES` (`{"memory":"big"}`), admitted
   against `/dev/shm` at that size, with `memory.max` raised by the same amount. **Acceptance, 2026-12-07,
-  BaileyServ, main b18bec3, `AC_MEMORY_SIZES=big=6144`:** agent `big1` got QEMU `-m 6144M`, guest MemTotal
+  BaileyServ, main b18bec3, `AC_MEMORY_SIZES=big=6144`, one run:** agent `big1` got QEMU `-m 6144M`, guest MemTotal
   6,050,440 kB and `memory.max` 6656 MiB; a plain agent still got `-m 2048M` and 2560 MiB. nushell a481925's
   cold release build (thin LTO, 2 cargo jobs) in `big1` finished: exit 0 after 4,532 s, guest used peak 3,119 of
   5,908 MiB, largest rustc 2,031 MiB, no OOM kill in the guest (kernel counter; the guest withheld `dmesg`) or the
@@ -356,7 +356,7 @@ the host.
 - Claude Code's own install documentation still asks for 4 GB. A medium C++ build (CMake) fits in 2048; a
   large Rust workspace with LTO (nushell) does not at 3072, and 4096 was inconclusive
   ([Bigger builds](#bigger-builds-1059)). Give those agents more memory instead of raising the default: a
-  `big` (6144) agent built nushell (ADR-033, 2026-12-07).
+  `big` (6144) agent built nushell once, with the bench's swap guard raised (ADR-033, 2026-12-07).
 
 **vCPUs. Proposal: `default_vcpus = 2`.**
 - A build is ~40% faster with 2 vCPUs (release 52 s against 86 s warm), and 2 builds at once still finish
@@ -562,7 +562,7 @@ case, `measured: 20 did not hold a burst`: the lower limit was run here and fail
 | `/dev/shm` = MemTotal − 8 GiB (MemTotal/2 below 16 GiB; error below 8 GiB) | the staircase's N=6 failure with RAM free; ADR-012's 15717 MiB | MemTotal 23909 MiB (± 2 GiB) | the 8 GiB reserve on bigger hosts: this host used ~1.5 GiB idle plus page cache |
 | `default_maxmemory` = 8192 at ≤ 36 address bits | install.md note 3: QEMU's "phys-bits too low (36)" | 36 bits | fewer than 36 bits; above 36 Kata's default is left alone, untested here |
 | `default_vcpus` = 2 at ≥ 4 cores, else 1, never above 2 | Builds at once: 2 vCPUs ~40% faster, 3 builds at 2 vCPUs 7% slower | 4 cores | any other core count; more than 2 vCPUs per guest was never run |
-| `default_memory` idle 2048, build 2048, heavy 4096 | Claude Code ~475 MiB used; this repo's builds 468 MiB used, ≥ 65% free | idle, build; CMake fits 2048 (#1059) | heavy: nushell (Rust, thin LTO) OOMs at 3072, 4096 inconclusive, so heavy is not proven for a large Rust workspace; a 6144 per-agent size (ADR-033) built it |
+| `default_memory` idle 2048, build 2048, heavy 4096 | Claude Code ~475 MiB used; this repo's builds 468 MiB used, ≥ 65% free | idle, build; CMake fits 2048 (#1059) | heavy: nushell (Rust, thin LTO) OOMs at 3072, 4096 inconclusive, so heavy is not proven for a large Rust workspace; a 6144 per-agent size (ADR-033) built it once, with the bench's swap guard raised |
 | `AC_MAX_RUNNING_JOBS` = cores | ADR-013, Jobs at once | 4 cores | other core counts |
 | `AC_JOB_CPU_PSI_MAX` = 40 (the default) on every shape | Job start gate under real builds: at 20 three builds started at CPU PSI 2.8, 16.8 and 16.1; 3 builds peak at 56–59, so 40 is a safety valve against saturation, not a burst limiter; the job cap and `/dev/shm` admission bound the load | 4 cores, 2 vCPUs: `measured: 20 did not hold a burst` | every other shape: `extrapolated` |
 | Forecast: agents = floor((`/dev/shm` − 512) / guest), builds = floor(cores / vCPUs) | Admission capacity; Builds at once | 7 agents and 2 builds here | the builds figure on other core counts |

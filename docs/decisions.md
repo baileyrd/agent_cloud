@@ -1705,8 +1705,11 @@ the reporting CPU cost under real builds.
 
 
 ## ADR-033: A create may name a bigger guest memory size
-**Status:** accepted (Nano, 2026-12-07); built in PR #75, rolled out on BaileyServ with `AC_MEMORY_SIZES=big=6144`
-and verified live the same day: nushell's release build finished in a `big` agent (sizing.md). Mill Board card #1059. Nano chose a per-agent size
+**Status:** accepted (Nano, 2026-12-07); built in PR #75 and rolled out on BaileyServ with `AC_MEMORY_SIZES=big=6144`.
+Acceptance (below) is **partly met**, from one run on BaileyServ as that run reported it (not re-checked from outside the
+host): nushell's release build finished in a `big` agent with no guest OOM, but only with the bench's swap guard
+raised (`SWAP_PAGES_S=65536`); the default limit would have stopped it, so the build has not finished under the
+ordinary guard (sizing.md, "Bigger builds"). Mill Board card #1059. Nano chose a per-agent size
 over raising the default or parking it, then accepted this record (project thread, 2026-12-07).
 **Context:** every agent gets Kata's `default_memory` (2048, ADR-012) and one `AC_AGENT_MEMORY_MIB`
 (`memory.max`, ADR-023). That fits Claude Code, this repo's builds and a medium C++ build. A large Rust workspace

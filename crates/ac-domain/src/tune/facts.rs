@@ -78,6 +78,10 @@ pub struct Kata {
     pub initrd: Option<String>,
     /// The guest kernel's path.
     pub kernel: Option<String>,
+    /// `enable_annotations` as written after `=` (ADR-033): the annotation patterns Kata lets a
+    /// container set, read with [`string_list`] only by the check that needs them, so an array
+    /// this reader cannot parse never stops anything else. `None`: not set (Kata allows none).
+    pub enable_annotations: Option<String>,
 }
 
 /// Owner and permission bits of a file.
@@ -345,6 +349,48 @@ pub fn kata_assignment(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim().trim_matches('"')))
 }
 
+/// A one-line TOML array of strings (`[".*"]`, `["default_memory", 'x']`, `[]`) at the start of
+/// `raw`, then nothing but spaces and an optional comment. An array split over lines is an error.
+pub fn string_list(raw: &str) -> Result<Vec<String>, String> {
+    let mut rest = raw
+        .trim_start()
+        .strip_prefix('[')
+        .ok_or_else(|| format!("not a one-line array of strings: {}", raw.trim()))?
+        .trim_start();
+    let mut out = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix(']') {
+            let tail = after.trim_start();
+            if tail.is_empty() || tail.starts_with('#') {
+                return Ok(out);
+            }
+            return Err(format!("unexpected text after the array: {tail}"));
+        }
+        let (item, after) = leading_string(rest)?;
+        out.push(item);
+        rest = after.trim_start();
+        rest = match rest.strip_prefix(',') {
+            Some(r) => r.trim_start(),
+            None if rest.starts_with(']') => rest,
+            None => return Err(format!("not a one-line array of strings: {}", raw.trim())),
+        };
+    }
+}
+
+/// The TOML string at the start of `raw` and what follows it.
+fn leading_string(raw: &str) -> Result<(String, &str), String> {
+    if let Some(body) = raw.strip_prefix('\'') {
+        let end = body
+            .find('\'')
+            .ok_or_else(|| format!("unterminated string: {raw}"))?;
+        return Ok((body[..end].to_owned(), &body[end + 1..]));
+    }
+    match raw.strip_prefix('"') {
+        Some(body) => basic_string(body).ok_or_else(|| format!("bad string: {raw}")),
+        None => Err(format!("not a string: {raw}")),
+    }
+}
+
 /// A TOML string value at the start of `raw` (what follows `key =`): a basic string (`"..."`, with
 /// its escapes decoded) or a literal one (`'...'`, taken as written), then nothing but spaces and an
 /// optional comment. Paths in Kata's configuration are strings, so a bare word is an error.
@@ -448,6 +494,14 @@ pub fn kata(toml: &str) -> Result<Kata, String> {
             "kernel" if kata.kernel.is_some() => return Err("kernel is set twice".into()),
             "kernel" => {
                 kata.kernel = Some(path()?);
+                continue;
+            }
+            "enable_annotations" if kata.enable_annotations.is_some() => {
+                return Err("enable_annotations is set twice".into())
+            }
+            "enable_annotations" => {
+                let raw = line.split_once('=').map_or("", |(_, r)| r);
+                kata.enable_annotations = Some(raw.trim().to_owned());
                 continue;
             }
             _ => continue,
@@ -588,6 +642,7 @@ mod tests {
                 default_maxvcpus: Some(0),
                 initrd: Some("/var/cache/kata-containers/kata-containers-initrd.img".into()),
                 kernel: Some("/var/cache/kata-containers/vmlinuz.container".into()),
+                enable_annotations: None,
             })
         );
         // Missing keys are Kata's defaults; keys outside the hypervisor table do not count.

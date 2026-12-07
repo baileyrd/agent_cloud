@@ -393,6 +393,9 @@ impl<R: Runtime, S: SessionStore> App<R, S> {
                 if let Some(image) = &c.image {
                     line.push_str(&format!(" image={}", shown(image)));
                 }
+                if let Some(memory) = &c.memory {
+                    line.push_str(&format!(" memory={}", shown(memory)));
+                }
                 profiles = Some(Ok(c.profiles));
             }
         }

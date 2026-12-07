@@ -13,7 +13,9 @@
 
 pub mod images;
 mod jobs;
+pub mod memory;
 pub mod mirror;
+mod record;
 
 use std::path::Path;
 

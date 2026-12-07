@@ -1,8 +1,5 @@
 //! [`Images`] as a plain-text file beside the agent list copy (`<data>/state/images`), in the
-//! format of [`ac_domain::image::render`]. Rewritten whole on every change, atomically (temp file,
-//! fsync, rename, mode 0600). Its writers are the process holding the data directory's lock (the
-//! gateway, or `ac-ctl` while the gateway is stopped), so a read-modify-write cannot interleave
-//! with another process's.
+//! format of [`ac_domain::image::render`]; written as a [`crate::record`].
 
 use std::path::{Path, PathBuf};
 
@@ -10,8 +7,7 @@ use ac_domain::image::{self, Images as Record};
 use ac_domain::{AgentId, ImageRef};
 use ac_ports::{Images, PortError};
 
-use crate::err;
-use crate::mirror::make_private_dir;
+use crate::{err, record};
 
 /// Where the record lives, under the data directory.
 pub fn path(data: &Path) -> PathBuf {
@@ -31,20 +27,14 @@ impl ImageFile {
     }
 
     fn read(&self) -> Result<Record, PortError> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Record::new()),
-            Err(e) => return Err(err("read images", format!("{}: {e}", self.path.display()))),
+        let Some(text) = record::read(&self.path, "read images")? else {
+            return Ok(Record::new());
         };
         image::parse(&text).map_err(|e| err("read images", format!("{}: {e}", self.path.display())))
     }
 
     fn write(&self, all: &Record) -> Result<(), PortError> {
-        if let Some(dir) = self.path.parent() {
-            make_private_dir(dir).map_err(|e| err("write images", e.cause))?;
-        }
-        rusty_atomic_file::write_private(&self.path, image::render(all).as_bytes())
-            .map_err(|e| err("write images", format!("{}: {e}", self.path.display())))
+        record::write(&self.path, "write images", &image::render(all))
     }
 }
 

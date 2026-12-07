@@ -57,21 +57,21 @@ async function load({ scopes, tokens = [TOKEN], answers = {}, confirm = () => tr
 const AGENTS = {
   agents: [
     { id: 'a1', state: 'running' },
-    { id: 'b2', state: 'paused', health: 'unhealthy' },
+    { id: 'b2', state: 'paused', health: 'unhealthy', memory_mib: 6144 },
     { id: 'c3', state: 'destroyed' },
   ],
 };
 const text = (td) => td.textContent || td.children.map((c) => c.textContent).join('');
 const cells = (els) => els.rows.children.map((tr) => tr.children.map(text));
-const buttons = (els, row) => els.rows.children[row].children[3].children;
+const buttons = (els, row) => els.rows.children[row].children[4].children;
 const labels = (els) => els.rows.children.map((_, i) => buttons(els, i).map((b) => b.textContent));
 
 test('lists the agents with the actions each state allows', async () => {
   const { els } = await load({ scopes: ['agents:read', 'agents:write'], answers: { 'GET /api/v1/agents': [[200, AGENTS]] } });
-  assert.deepEqual(cells(els).map((c) => c.slice(0, 3)), [
-    ['a1', 'running', ''],
-    ['b2', 'paused', 'unhealthy'],
-    ['c3', 'destroyed', ''],
+  assert.deepEqual(cells(els).map((c) => c.slice(0, 4)), [
+    ['a1', 'running', '', ''],
+    ['b2', 'paused', 'unhealthy', '6144 MiB'],
+    ['c3', 'destroyed', '', ''],
   ]);
   assert.deepEqual(labels(els), [['Pause', 'Destroy', 'Purge'], ['Resume', 'Destroy', 'Purge'], ['Purge']]);
   assert.equal(els.create.hidden, false);

@@ -1,7 +1,7 @@
 //! Control-plane state backups (ADR-021 addendum) as pure rules. Next to the workspaces, a
 //! backup keeps what a lost host needs to come back with the same agents and tokens: the agent
 //! list with each agent's state, the token digests file, the egress agents file and each agent's
-//! recorded image. A state
+//! recorded image and guest size. A state
 //! backup is a directory `<dest>/_state/<id>/` holding those files (the ones the host has) and a
 //! `MANIFEST` with each file's size and SHA-256. These rules name the files and read and write the
 //! agent list and the manifest; hashing and file I/O are the caller's.
@@ -22,10 +22,13 @@ pub const EGRESS: &str = "egress-agents";
 /// Each agent's recorded image (card #1627). Older backups lack it; their agents boot on the
 /// host's default image.
 pub const IMAGES: &str = "images";
+/// Each agent's recorded guest size (ADR-033). Older backups lack it; their agents boot at the
+/// host's default size.
+pub const MEMORY: &str = "memory";
 /// The manifest.
 pub const MANIFEST: &str = "MANIFEST";
 /// Every file a state backup may hold besides the manifest.
-pub const FILES: [&str; 4] = [AGENTS, TOKENS, EGRESS, IMAGES];
+pub const FILES: [&str; 5] = [AGENTS, TOKENS, EGRESS, IMAGES, MEMORY];
 
 /// Why a state backup could not be read or restored.
 #[derive(Debug, Clone, PartialEq, Eq)]

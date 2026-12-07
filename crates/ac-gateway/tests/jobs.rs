@@ -2349,6 +2349,7 @@ fn ctr(
         command_timeout: None,
         trace: false,
         limits: Default::default(),
+        default_guest_mib: None,
         cgroup_root: "/sys/fs/cgroup".into(),
     };
     let _ = std::fs::create_dir_all(root.join("workspaces/a1"));

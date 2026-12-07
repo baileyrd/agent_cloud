@@ -221,6 +221,7 @@ fn kata_of(v: &Value) -> Option<Kata> {
         default_maxvcpus: n("default_maxvcpus")?,
         initrd: v.get("initrd").and_then(Value::as_str).map(str::to_owned),
         kernel: v.get("kernel").and_then(Value::as_str).map(str::to_owned),
+        enable_annotations: None,
     })
 }
 

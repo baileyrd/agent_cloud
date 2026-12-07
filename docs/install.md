@@ -90,6 +90,15 @@ the gateway running, allowlist the desktop image in `gateway.env`
 stopping the gateway for `ac-ctl`. An agent created before this record existed boots on `AC_IMAGE`:
 destroy it (the workspace stays) and create it again with its image.
 
+**Bigger agents (ADR-033).** A large build (a big Rust workspace with LTO) does not fit the default 2048 MiB
+guest ([sizing.md](sizing.md#bigger-builds-1059)). List bigger sizes in `gateway.env`, such as
+`AC_MEMORY_SIZES=big=6144`, and create with `{"memory":"big"}` (or the MCP `create_agent` tool's `memory`).
+The size is recorded in `$AC_DATA/state/memory` and in state backups; resume and fork keep it, admission
+counts the agent at that size, and its `memory.max` is the size plus the overhead `AC_AGENT_MEMORY_MIB` gives a
+default guest (2560 − 2048 = 512 here, so 6656). The gateway refuses to start unless Kata's
+`enable_annotations` allows `default_memory` (Fedora's package allows every annotation, `[".*"]`) and every
+size is within `default_maxmemory`. `ac-ctl create` makes default-sized agents only.
+
 **Checkpoint:** `scripts/desktop-smoke.sh` ends with `PASS`: `xrandr` shows `DUMMY0`; Xorg, xfce4-session and
 xfwm4 run as `agent`; chrome://policy shows the managed policies in effect; and guest used memory and the sandbox
 cgroup's `memory.current` are both at most 2 GiB at idle.

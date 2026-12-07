@@ -21,6 +21,27 @@ impl<S: Spawner> CtrRuntime<S> {
         format!("/{}/{id}", self.cfg.namespace)
     }
 
+    /// The configured limits, or for a sized guest the same overhead above its size.
+    fn limits_for(
+        &self,
+        op: &'static str,
+        guest_mib: Option<u64>,
+    ) -> Result<ac_domain::AgentLimits, PortError> {
+        let limits = self.cfg.limits;
+        let (Some(guest), Some(_)) = (guest_mib, limits.memory_mib) else {
+            return Ok(limits);
+        };
+        let Some(default) = self.cfg.default_guest_mib else {
+            return Err(PortError {
+                op,
+                cause: "a sized guest under AC_AGENT_MEMORY_MIB needs the default guest size \
+                        (CtrConfig.default_guest_mib)"
+                    .into(),
+            });
+        };
+        Ok(limits.for_guest(default, guest))
+    }
+
     fn cgroup_dir(&self, id: &AgentId) -> PathBuf {
         self.cfg
             .cgroup_root
@@ -81,9 +102,15 @@ impl<S: Spawner> CtrRuntime<S> {
         self.btrfs(op, &args)
     }
 
-    /// Write `cpu.max` and `memory.max` on the running sandbox's cgroup, if either is limited.
-    pub(crate) fn limit_cgroup(&self, op: &'static str, id: &AgentId) -> Result<(), PortError> {
-        let limits = &self.cfg.limits;
+    /// Write `cpu.max` and `memory.max` on the running sandbox's cgroup, if either is limited. A
+    /// guest of `guest_mib` (ADR-033) gets the default guest's memory overhead above its size.
+    pub(crate) fn limit_cgroup(
+        &self,
+        op: &'static str,
+        id: &AgentId,
+        guest_mib: Option<u64>,
+    ) -> Result<(), PortError> {
+        let limits = &self.limits_for(op, guest_mib)?;
         if !limits.has_cgroup() {
             return Ok(());
         }

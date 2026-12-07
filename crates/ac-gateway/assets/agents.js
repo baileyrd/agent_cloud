@@ -67,6 +67,8 @@
       link(agent.id),
       el('td', agent.state, { className: 'state' }),
       el('td', agent.health ?? ''),
+      // Only an agent created with a named size has one (ADR-033); the rest are the default guest.
+      el('td', agent.memory_mib ? `${agent.memory_mib} MiB` : ''),
       buttons,
     );
     return tr;

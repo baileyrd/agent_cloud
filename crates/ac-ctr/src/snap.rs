@@ -737,6 +737,7 @@ esac"#;
                 command_timeout: None,
                 trace: false,
                 limits: Default::default(),
+                default_guest_mib: None,
                 cgroup_root: "/sys/fs/cgroup".into(),
             };
             let mut rt = CtrRuntime::new(
@@ -1145,6 +1146,7 @@ esac"#;
             command_timeout: Some(std::time::Duration::from_secs(60)),
             trace: true,
             limits: Default::default(),
+            default_guest_mib: None,
             cgroup_root: "/sys/fs/cgroup".into(),
         };
         let rt = CtrRuntime::new(LinuxSpawner, cfg);

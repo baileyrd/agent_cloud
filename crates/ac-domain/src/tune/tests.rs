@@ -44,6 +44,7 @@ fn this_host() -> HostFacts {
             default_maxvcpus: Some(0),
             initrd: Some("/var/cache/kata-containers/kata-containers-initrd.img".into()),
             kernel: Some("/var/cache/kata-containers/vmlinuz.container".into()),
+            enable_annotations: None,
         }),
         gateway: Fact::Known(env(&[
             ("AC_IMAGE", "localhost/agent-shell:dev"),

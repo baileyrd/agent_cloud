@@ -8,7 +8,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use ac_domain::backup::{next_id, BackupId};
-use ac_domain::state::{self, Entry, AGENTS, IMAGES, MANIFEST, TOKENS};
+use ac_domain::state::{self, Entry, AGENTS, IMAGES, MANIFEST, MEMORY, TOKENS};
 use ac_ports::SessionStore;
 use ac_store::mirror::Mirrored;
 use ac_store::EngineStore;
@@ -42,6 +42,7 @@ impl Paths {
         match name {
             AGENTS => ac_store::mirror::path(&self.data),
             IMAGES => ac_store::images::path(&self.data),
+            MEMORY => ac_store::memory::path(&self.data),
             TOKENS => self.tokens.clone(),
             _ => self.egress.clone(),
         }

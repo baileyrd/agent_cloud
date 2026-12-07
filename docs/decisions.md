@@ -1716,12 +1716,13 @@ Raising the default to 4096 would admit 3 agents here instead of 7 and is not sh
 - *Named sizes, not free-form:* `AC_MEMORY_SIZES` in `gateway.env`, comma-separated `<name>=<MiB>` (for
   example `big=6144`), parsed like `AC_IMAGES` (#1627). A create may send `{"memory": "<name>"}`; an unknown
   name is 400. No name keeps today's guest. The operator bounds what a token can ask for.
-- *Recorded per agent:* the size name and MiB go in `$AC_DATA/state/memory` beside `state/images`, are reused on
-  resume and inherited by a fork, and are in state backups. An existing agent's size does not change.
+- *Recorded per agent:* the size in MiB (not its name, so renaming or dropping a name in `gateway.env` leaves
+  existing agents as they are) goes in `$AC_DATA/state/memory` beside `state/images`, is reused on resume and
+  inherited by a fork, and is in state backups. An existing agent's size does not change.
 - *Boot:* `ctr run --annotation io.katacontainers.config.hypervisor.default_memory=<MiB>` for a sized agent.
   Kata takes it only when `enable_annotations` in `[hypervisor.qemu]` lists `default_memory`. With
   `AC_MEMORY_SIZES` set the gateway refuses to start unless that holds and every size is at most
-  `default_maxmemory`, and `ac-ctl doctor` checks the same.
+  `default_maxmemory`. (An `ac-ctl doctor` check of the same is not built yet.)
   *Spike, BaileyServ 2026-12-07 (containerd/ctr 2.4.2, Kata 3.26.0):* `ctr run --annotation
   io.katacontainers.config.hypervisor.default_memory=3072` gave that guest MemTotal 2,960,020 kB, QEMU
   `-m 3072M,slots=10,maxmem=9216M` and a 3072M `/dev/shm` backing file; a guest without it stayed at 2048 (MemTotal
@@ -1733,8 +1734,9 @@ Raising the default to 4096 would admit 3 agents here instead of 7 and is not sh
 - *`memory.max` (ADR-023):* a sized agent gets its size plus the same overhead as a default one
   (`AC_AGENT_MEMORY_MIB` minus the default guest, 512 on BaileyServ). #1059 saw that overhead bind first under a
   big build (virtiofsd page cache), so the acceptance run measures it and may raise it.
-- *Surfaces:* the agent's size shows in `GET /agents/{id}`, the agents page and MCP's create tool (a `memory`
-  argument limited to the configured names).
+- *Surfaces:* a sized agent's record (`GET /agents/{id}`, the list, lifecycle replies) carries `memory_mib`, the
+  agents page shows it, MCP's `create_agent` takes a `memory` name, and the audit line names it. The page's create
+  form, like its image choice, is not offered; `ac-ctl create` makes default-sized agents.
 **Acceptance:** with `big=6144`, nushell's release build (`real-build-bench.sh`, at 2 vCPUs) finishes in a `big`
 agent without a guest OOM or the host guard stopping it, while default agents and admission are unchanged.
 **Alternatives considered:**

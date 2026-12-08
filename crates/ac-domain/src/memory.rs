@@ -156,8 +156,10 @@ fn allows(pattern: &str) -> bool {
 
 /// `memory.max` for a guest of `guest_mib` when the configured limit `limit_mib` was set for
 /// guests of `default_mib`: the overhead above the guest grows in proportion to it (ADR-033), so
-/// a 3x guest gets 3x the page-cache room. A guest no bigger than the default keeps the
-/// configured limit, and a limit below its guest (nonsense) is left alone.
+/// a 3x guest gets 3x the page-cache room. Unchanged: a guest no bigger than the default, a
+/// zero `default_mib` (nothing to scale from) and an unlimited `u64::MAX` all return the
+/// configured limit. A limit at or below `default_mib` has no overhead to scale, so a bigger
+/// guest gets exactly its own size.
 pub fn limit_for(limit_mib: u64, default_mib: u64, guest_mib: u64) -> u64 {
     if guest_mib <= default_mib || default_mib == 0 || limit_mib == u64::MAX {
         return limit_mib;

@@ -95,7 +95,7 @@ guest ([sizing.md](sizing.md#bigger-builds-1059)). List bigger sizes in `gateway
 `AC_MEMORY_SIZES=big=6144`, and create with `{"memory":"big"}` (or the MCP `create_agent` tool's `memory`).
 The size is recorded in `$AC_DATA/state/memory` and in state backups; resume and fork keep it, admission
 counts the agent at that size, and its `memory.max` is the size plus the overhead `AC_AGENT_MEMORY_MIB` gives a
-default guest (2560 − 2048 = 512 here, so 6656). The gateway refuses to start unless Kata's
+default guest, scaled with the size (2560 − 2048 = 512 here, so 512 × 3 over 6144: 7680). The gateway refuses to start unless Kata's
 `enable_annotations` allows `default_memory` (Fedora's package allows every annotation, `[".*"]`) and every
 size is within `default_maxmemory`. `ac-ctl create` makes default-sized agents only.
 

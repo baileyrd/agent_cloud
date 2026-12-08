@@ -1737,9 +1737,10 @@ Raising the default to 4096 would admit 3 agents here instead of 7 and is not sh
   other sizes, a size above `default_maxmemory`, a launch through the gateway.
 - *Admission (ADR-012):* count each agent at its recorded size instead of one guest size for all. The capacity
   figure "how many more" stays in default-sized agents; a sized create's shortfall names its own size.
-- *`memory.max` (ADR-023):* a sized agent gets its size plus the same overhead as a default one
-  (`AC_AGENT_MEMORY_MIB` minus the default guest, 512 on BaileyServ). #1059 saw that overhead bind first under a
-  big build (virtiofsd page cache), so the acceptance run measures it and may raise it.
+- *`memory.max` (ADR-023):* a sized agent gets its size plus the default overhead (`AC_AGENT_MEMORY_MIB` minus
+  the default guest, 512 on BaileyServ) scaled by size over the default guest. The first build used a flat
+  512; #1059's acceptance run saw it bind under a big build (virtiofsd page cache), swapping up to 444 MiB of
+  guest RAM, which the default swap guard stops. Scaled, a 6144 guest gets 7680 (2026-12-08; confirm with a run).
 - *Surfaces:* a sized agent's record (`GET /agents/{id}`, the list, lifecycle replies) carries `memory_mib`, the
   agents page shows it, MCP's `create_agent` takes a `memory` name, and the audit line names it. The page's create
   form, like its image choice, is not offered; `ac-ctl create` makes default-sized agents.

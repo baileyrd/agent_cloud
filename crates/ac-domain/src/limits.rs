@@ -108,7 +108,7 @@ impl AgentLimits {
     }
 
     /// These limits for a guest of `guest_mib` when they were set for guests of `default_mib`:
-    /// a bigger guest keeps the same memory overhead above it (ADR-033).
+    /// a bigger guest gets a proportionally bigger memory overhead above it (ADR-033).
     pub fn for_guest(&self, default_mib: u64, guest_mib: u64) -> Self {
         Self {
             memory_mib: self

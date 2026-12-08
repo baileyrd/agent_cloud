@@ -1216,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sized_boot_names_its_memory_and_keeps_the_same_overhead() {
+    fn a_sized_boot_names_its_memory_and_scales_the_overhead() {
         let (mut rt, log, root) = rt(ExitStatus::Code(0));
         let cg = limited(&mut rt, &root, "13401\n");
         rt.cfg.default_guest_mib = Some(2048);
@@ -1232,8 +1232,8 @@ mod tests {
             run.windows(2).any(|w| w == ["--annotation", want.as_str()]),
             "{run:?}"
         );
-        // 2560 for a 2048 guest is 512 over it; a 6144 guest gets 6656.
-        assert_eq!(read(&cg.join("memory.max")), (6656u64 << 20).to_string());
+        // 2560 for a 2048 guest is 512 over it; a 6144 guest gets 3 x that: 7680.
+        assert_eq!(read(&cg.join("memory.max")), (7680u64 << 20).to_string());
         let _ = std::fs::remove_dir_all(root);
     }
 

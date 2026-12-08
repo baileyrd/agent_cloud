@@ -155,11 +155,16 @@ fn allows(pattern: &str) -> bool {
 }
 
 /// `memory.max` for a guest of `guest_mib` when the configured limit `limit_mib` was set for
-/// guests of `default_mib`: the same overhead above the guest (ADR-033). A guest no bigger than
-/// the default keeps the configured limit.
+/// guests of `default_mib`: the overhead above the guest grows in proportion to it (ADR-033), so
+/// a 3x guest gets 3x the page-cache room. A guest no bigger than the default keeps the
+/// configured limit, and a limit below its guest (nonsense) is left alone.
 pub fn limit_for(limit_mib: u64, default_mib: u64, guest_mib: u64) -> u64 {
-    let extra = guest_mib.saturating_sub(default_mib);
-    limit_mib.saturating_add(extra)
+    if guest_mib <= default_mib || default_mib == 0 || limit_mib == u64::MAX {
+        return limit_mib;
+    }
+    let overhead = u128::from(limit_mib.saturating_sub(default_mib));
+    let scaled = overhead * u128::from(guest_mib) / u128::from(default_mib);
+    u64::try_from(u128::from(guest_mib) + scaled).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -267,8 +272,9 @@ mod tests {
     }
 
     #[test]
-    fn a_bigger_guest_keeps_the_same_overhead() {
-        assert_eq!(limit_for(2560, 2048, 6144), 6656);
+    fn a_bigger_guest_scales_its_overhead() {
+        assert_eq!(limit_for(2560, 2048, 6144), 7680, "512 x 3 over 6144");
+        assert_eq!(limit_for(2560, 2048, 4096), 5120);
         assert_eq!(limit_for(2560, 2048, 2048), 2560);
         assert_eq!(
             limit_for(2560, 2048, 1024),
@@ -276,5 +282,7 @@ mod tests {
             "never below the configured limit"
         );
         assert_eq!(limit_for(u64::MAX, 0, 1), u64::MAX);
+        assert_eq!(limit_for(2560, 0, 6144), 2560, "no default to scale from");
+        assert_eq!(limit_for(2000, 2048, 6144), 6144, "no overhead, none added");
     }
 }

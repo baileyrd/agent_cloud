@@ -11,6 +11,14 @@ calls the agents themselves make.
 > are unverified are marked **[unverified]**. See [docs/research-notes.md](docs/research-notes.md)
 > for what the design is based on and what is still unknown.
 
+## Capabilities
+
+- `agent-microvms`: Self-hosted Kata microVM per AI agent on one home server (early build)
+- `agent-desktop`: Watch and take over an agent's desktop over one authenticated WebSocket
+- `sandbox-mcp`: MCP endpoint whose tools follow the caller's token scopes
+- `egress-allowlist`: Allowlisted network egress for agent sandboxes
+- `workspace-checkpoints`: Persistent workspaces with checkpoints, restore, forks and backups on btrfs
+
 ## What you get
 
 - One isolated microVM per agent, with its own guest kernel (hardware isolation, not just namespaces).
